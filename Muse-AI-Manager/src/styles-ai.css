@@ -1,0 +1,53 @@
+.panel-actions{display:flex;gap:10px;flex-wrap:wrap}
+.task-panel>header{flex-wrap:wrap}
+.panel-tabs{display:flex;gap:24px;border-bottom:1px solid var(--line);margin-top:28px}
+.panel-tabs button{background:none;border:0;border-bottom:2px solid transparent;padding:12px 0;color:var(--muted);font-size:14px}
+.panel-tabs button[aria-selected=true]{border-bottom-color:var(--accent);color:var(--text)}
+.panel-tabs button:hover{color:var(--text)}
+.task-tools>div{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+.task-filter{display:flex;gap:12px;align-items:center;color:var(--muted);font-size:12px;margin:0 0 18px}
+.task-filter select{max-width:350px;background:#191e22;color:var(--text);border:1px solid #475159;padding:7px 10px;border-radius:6px;font:inherit}
+.team-intro{font-size:13px;color:var(--muted);max-width:75ch;line-height:1.8;margin:8px 0 24px}
+.team-row{display:grid;grid-template-columns:minmax(170px,1.1fr) minmax(130px,1fr) minmax(135px,1fr) auto;gap:24px;border-top:1px solid var(--line);padding:22px 0;align-items:start}
+.team-row>div{min-width:0}
+.team-row h3{font-size:16px;margin:0 0 7px;font-weight:600}
+.team-row p{font-size:12px;line-height:1.8;overflow-wrap:anywhere;margin:0;white-space:pre-wrap;color:#b9c7c0}
+.team-row .team-email{color:var(--muted)}
+.team-row .team-availability{margin-top:7px;color:var(--accent)}
+.team-work strong{font-size:13px;font-weight:500;font-variant-numeric:tabular-nums}
+.team-work p{margin-top:7px;max-height:72px;overflow-y:auto}
+.team-actions{display:flex;flex-direction:column;align-items:start;gap:9px}
+.team-actions .secondary{padding:6px 10px;font-size:12px;white-space:nowrap}
+.assignment-reason{font-size:12px;color:#b9c7c0;line-height:1.8}
+.task-requirements{font-size:12px;color:var(--muted);margin-top:12px}
+.task-requirements summary{cursor:pointer}
+.task-result{font-size:13px;color:var(--text);white-space:pre-wrap;line-height:1.8;max-height:220px;overflow-y:auto}
+.settings-details>.secondary{margin-right:10px;margin-top:10px}
+dialog.batch-dialog{width:790px}
+.batch-row{border-top:1px solid var(--line);margin-top:22px;padding-top:14px}
+.batch-row-heading{display:flex;align-items:center;justify-content:space-between}
+.batch-row-heading h3,.batch-preview h3{font-size:14px;font-weight:600;margin:0}
+.batch-choices{display:grid;grid-template-columns:1.35fr 1fr;gap:16px}
+.batch-choices .field{margin:8px 0}
+.batch-row .field textarea{min-height:90px}
+.batch-preview{margin-top:22px}
+.batch-preview-row{border-top:1px solid var(--line);padding:14px 0;font-size:12px}
+.batch-preview-row:first-of-type{margin-top:14px}
+.batch-preview-row strong{font-weight:500;overflow-wrap:anywhere}
+.batch-preview-row p{color:var(--muted);line-height:1.8;margin:6px 0 0}
+.task-panel [hidden],.task-filter[hidden]{display:none!important}
+.task-badges{display:inline-flex;gap:6px;align-items:center;margin-left:8px;flex-wrap:wrap}
+.task-badge{font-size:11px;padding:2px 7px;border-radius:999px;border:1px solid var(--line);color:#b9c7c0;background:#1e2429;font-weight:500}
+.task-badge.kind-video{border-color:#0fa98a;color:#4fe3c1;background:rgba(15,169,138,.12)}
+.task-badge.kind-image{border-color:#6366f1;color:#a5b4fc;background:rgba(99,102,241,.12)}
+.task-badge.src-studio{border-color:#0fa98a;color:#7ee8d0}
+.task-badge.src-deepseek{border-color:#6366f1;color:#c7d2fe}
+.quota-pill{display:inline-block;margin-top:4px;font-size:11px;color:#4fe3c1}
+.status-pill{display:inline-block;margin-top:5px;margin-left:6px;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:500;border:1px solid transparent}
+.status-pill.restricted{color:#fca5a5;border-color:rgba(239,68,68,.5);background:rgba(239,68,68,.14)}
+.status-pill.cooling{color:#fcd34d;border-color:rgba(245,158,11,.5);background:rgba(245,158,11,.14)}
+.status-pill.depleted{color:#fdba74;border-color:rgba(249,115,22,.45);background:rgba(249,115,22,.12)}
+.team-row .team-availability.warn{color:#f59e0b}
+.brand-mark,.welcome-mark{background:transparent!important;overflow:hidden}
+.brand-mark img,.welcome-mark img{width:100%;height:100%;object-fit:contain;display:block}
+@media(max-width:1150px){.team-row{grid-template-columns:minmax(170px,1fr) minmax(130px,1fr) auto;gap:16px}.team-skills{grid-column:1/3;grid-row:2}.team-actions{grid-column:3;grid-row:1/3}.task-panel{padding:24px}.task-panel h2{font-size:22px}.task-tools{flex-wrap:wrap}.batch-choices{grid-template-columns:1fr}}

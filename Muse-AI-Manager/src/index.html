@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Muse AI Manager</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="styles-ai.css">
+</head>
+<body>
+<svg class="symbols" aria-hidden="true"><defs>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="m16 3 5 5-12 12-6 1 1-6ZM14 5l5 5"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="m14 5-7 7 7 7"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path d="m10 5 7 7-7 7"/></symbol>
+  <symbol id="i-reload" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 7M20 4v7h-7"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7M5 9v12h14V9M9 21v-7h6v7"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></symbol>
+  <symbol id="i-save" viewBox="0 0 24 24"><path d="M20 21H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h13l4 4v13a1 1 0 0 1-1 1ZM7 3v6h9V3M7 21v-8h10v8"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="m9 3-1 3-3 1-2 3 2 2-1 3 2 3 3-1 3 2 3-2 3 1 2-3-1-3 2-2-2-3-3-1-1-3Z"/><circle cx="12" cy="11" r="3"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V3H3v13h5"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7V4h7l3 3h8v14H3Z"/></symbol>
+  <symbol id="i-message" viewBox="0 0 24 24"><path d="M21 4H3v14h5l4 4 4-4h5ZM7 9h10M7 13h7"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
+</defs></svg>
+<div class="app">
+  <aside class="sidebar" aria-label="账号与指令">
+    <div class="brand"><div class="brand-mark" aria-hidden="true"><img src="../assets/icon.png" alt=""></div><div><h1>Muse AI</h1><p>账号管理器</p></div><span class="version">v1.0</span></div>
+    <div class="sidebar-actions"><button class="primary wide" id="add-account"><svg class="icon"><use href="#i-plus"/></svg>添加账号</button><button id="import-accounts" class="text-button wide">批量导入账号</button><label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="search" placeholder="搜索名称或备注" aria-label="搜索账号" autocomplete="off"></label></div>
+    <button id="tasks-button" class="tasks-nav"><svg class="icon"><use href="#i-message"/></svg><span>任务与分工</span><span id="task-count">0</span></button>
+    <div class="section-heading"><h2>我的账号</h2><span id="account-count">0</span></div>
+    <div id="accounts" class="accounts" role="list" aria-label="账号列表"></div>
+    <section class="prompts"><div class="section-heading"><h2><svg class="icon"><use href="#i-message"/></svg>常用指令</h2><button id="add-prompt" class="icon-button" title="添加常用指令" aria-label="添加常用指令"><svg class="icon"><use href="#i-plus"/></svg></button></div><div id="prompt-list"></div></section>
+    <footer class="sidebar-footer"><svg class="icon"><use href="#i-lock"/></svg><div><strong>登录数据保存在本机</strong><span>各账号使用独立浏览器空间</span></div><button id="settings" class="icon-button" title="设置" aria-label="设置"><svg class="icon"><use href="#i-settings"/></svg></button></footer>
+  </aside>
+  <main class="workspace">
+    <header class="toolbar"><div class="navigation"><button class="icon-button" id="back" title="后退" aria-label="后退" disabled><svg class="icon"><use href="#i-back"/></svg></button><button class="icon-button" id="forward" title="前进" aria-label="前进" disabled><svg class="icon"><use href="#i-next"/></svg></button><button class="icon-button" id="reload" title="刷新网页" aria-label="刷新网页" disabled><svg class="icon"><use href="#i-reload"/></svg></button><button class="icon-button" id="home" title="打开 Muse 首页" aria-label="打开 Muse 首页" disabled><svg class="icon"><use href="#i-home"/></svg></button></div><div class="page-context"><strong id="active-name">Muse 工作区</strong><span id="page-url">muse.ai</span></div><button id="open-studio" class="secondary" title="打开 museAPI-video 视频创作台与无限画布">视频创作台</button><button id="verification" class="secondary" hidden>收验证码</button><button id="save" class="secondary" disabled><svg class="icon"><use href="#i-save"/></svg>保存登录态</button></header>
+    <div class="browser-space" id="browser-space">
+      <div class="welcome" id="welcome"><div class="welcome-mark" aria-hidden="true"><img src="../assets/icon.png" alt=""></div><h2>每个账号，<br>都有自己的 Muse。</h2><p>登录后自动保存，切换账号继续使用。<br>Cookie 和网站数据彼此独立。</p><button class="primary" id="first-account"><svg class="icon"><use href="#i-plus"/></svg>添加第一个账号</button><ol class="welcome-steps"><li><span>1</span>创建账号空间</li><li><span>2</span>在网页完成登录</li><li><span>3</span>下次打开继续使用</li></ol><p class="fine-print">网站要求重新验证时，仍需再次登录。</p></div>
+      <div class="page-error" id="page-error" hidden><svg class="icon"><use href="#i-globe"/></svg><h2>暂时无法打开网页</h2><p id="error-detail"></p><button class="primary" id="retry">重新加载</button></div>
+      <section class="task-panel" id="task-panel" hidden>
+        <header><div><h2>任务与账号分工</h2><p>按职责选择账号，给每个账号分配不同任务。</p></div><div class="panel-actions"><button id="batch-tasks" class="secondary">批量分配</button><button id="new-task" class="primary"><svg class="icon"><use href="#i-plus"/></svg>安排任务</button></div></header>
+        <nav class="panel-tabs" role="tablist" aria-label="任务管理视图"><button id="tasks-tab" role="tab" aria-selected="true" aria-controls="task-list">任务队列</button><button id="team-tab" role="tab" aria-selected="false" aria-controls="team-list" tabindex="-1">账号分工</button></nav>
+        <div class="task-tools"><div><span id="api-status"></span><button id="ai-settings" class="text-button">AI 接入设置</button></div><button id="sync-sessions" class="text-button" hidden>一键校准登录态</button><button id="apply-roles" class="text-button" hidden>给未分工账号设置推荐职责</button><button id="archive-tasks" class="text-button">清理已完成记录</button></div>
+        <label class="task-filter" id="task-filter-label">查看账号<select id="task-filter" aria-label="按账号筛选任务"></select></label>
+        <div id="task-list" role="tabpanel" aria-labelledby="tasks-tab"></div><div id="team-list" role="tabpanel" aria-labelledby="team-tab" hidden></div>
+        <p class="task-footnote">自动完成模式会发送任务、等待本次回答并收集结果，同一账号的后续任务自动衔接。仅准备草稿和仅发送模式保留原行为。软件运行期间执行队列。</p>
+      </section>
+    </div>
+    <footer class="statusbar"><div><span class="status-dot" id="status-dot"></span><span id="status-text">准备好添加第一个账号</span></div><div class="zoom"><button id="zoom-out" aria-label="缩小网页" disabled>−</button><button id="zoom-reset" title="恢复默认缩放" disabled>100%</button><button id="zoom-in" aria-label="放大网页" disabled>+</button></div></footer>
+  </main>
+</div>
+<dialog id="dialog"><div class="dialog-heading"><h2 id="dialog-title"></h2><button class="icon-button" id="dialog-close" aria-label="关闭对话框"><svg class="icon"><use href="#i-close"/></svg></button></div><div id="dialog-body"></div><p id="dialog-error" class="form-error" role="alert" hidden></p><div class="dialog-actions"><button class="secondary" id="cancel">取消</button><button class="primary" id="confirm">保存</button></div></dialog>
+<div class="toast" id="toast" role="status" hidden></div>
+<script src="renderer.js"></script>
+</body>
+</html>
+

@@ -1,0 +1,38 @@
+# Dependencies & Build Outputs
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+release/
+win-unpacked/
+.tmp-*/
+**/.tmp-*/
+
+# Logs
+*.log
+*.err.log
+npm-debug.log*
+
+# Local Secrets, Databases & Runtime Data (NEVER commit)
+.env
+**/.env
+.env.local
+**/.env.local
+!**/.env.example
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.bin
+*.dpapi
+*.tgz
+museAPI-video/server/data/
+profiles/
+vault/
+generated-media/
+tmp-refs/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

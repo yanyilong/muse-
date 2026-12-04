@@ -1,0 +1,304 @@
+'use strict';
+const $ = selector => document.querySelector(selector);
+let model = { accounts: [], prompts: [], tasks: [], platforms: [], automation: { enabled: false, port: 17462, allowSubmit: false, autoApprove: true }, activeId: null, website: 'https://muse.ai/' }, page = {}, modalAction = null, toastTimer, busy = false, taskPanel = false, teamTab = 'tasks', taskFilter = '';
+let dialogSaving = false, switchingDialog = false;
+const icon = name => { const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.classList.add('icon'); const use = document.createElementNS('http://www.w3.org/2000/svg', 'use'); use.setAttribute('href', '#i-' + name); svg.append(use); return svg; };
+function el(tag, className, text) { const e = document.createElement(tag); if (className) e.className = className; if (text !== undefined) e.textContent = text; return e; }
+function toast(message, error = false) { clearTimeout(toastTimer); $('#toast').textContent = message; $('#toast').className = 'toast' + (error ? ' error' : ''); $('#toast').hidden = false; toastTimer = setTimeout(() => $('#toast').hidden = true, error ? 8000 : 3500); }
+async function call(action, data) { const r = await window.muse.call(action, data); if (!r.ok) throw new Error(r.error); return r.data; }
+function active() { return model.accounts.find(a => a.id === model.activeId); }
+function date(value) { return value ? new Date(value).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : ''; }
+function render() {
+  $('#account-count').textContent = model.accounts.length;
+  const query = $('#search').value.trim().toLowerCase();
+  const list = model.accounts.filter(a => [a.name, a.note, a.email, a.profile?.role, ...(a.profile?.skills || [])].join(' ').toLowerCase().includes(query));
+  $('#accounts').replaceChildren();
+  if (!list.length) $('#accounts').append(el('div', 'list-empty', query ? '没有匹配的账号，试试其他名称。' : '还没有账号。添加一个独立空间，再到右侧网页登录。'));
+  for (const a of list) {
+    const row = el('div', 'account-row' + (a.id === model.activeId ? ' active' : '')); row.setAttribute('role', 'listitem'); row.dataset.id = a.id;
+    const select = el('button', 'account-select'); select.setAttribute('aria-pressed', String(a.id === model.activeId)); select.title = a.note ? `${a.name}\n${a.note}` : a.name;
+    select.append(el('span', 'avatar', Array.from(a.name)[0].toUpperCase()));
+    const info = el('span', 'account-info');
+    const quotaLeft = typeof a.quota?.weekly_used_pct === 'number' ? ` · 周余 ${Math.max(0, 100 - a.quota.weekly_used_pct)}%` : '';
+    const healthHint = a.healthStatus === 'restricted' ? ' · 受限跳过' : a.cooldown?.cooling ? ` · 冷却 ${Math.ceil(a.cooldown.remainingSeconds / 60)}m` : a.quotaEval?.depleted ? ' · 额度耗尽' : '';
+    info.append(el('span', 'account-name', a.name), el('span', 'account-note', (a.profile?.role ? `${a.profile.role} · ${a.workload?.open || 0} 条待办${a.profile.enabled ? '' : ' · 暂停'}` : a.confirmed ? '已标记登录 · ' + (a.note || '独立空间') : a.note || '请在网页登录') + quotaLeft + healthHint)); select.append(info);
+    select.onclick = () => perform(async () => { taskPanel = false; await syncOverlay(); model = await call('select', a.id); render(); });
+    const edit = el('button', 'icon-button account-edit'); edit.append(icon('edit')); edit.setAttribute('aria-label', `编辑 ${a.name}`); edit.title = '编辑账号'; edit.onclick = () => openAccount(a);
+    row.append(select, edit); $('#accounts').append(row);
+  }
+  $('#prompt-list').replaceChildren();
+  if (!model.prompts.length) $('#prompt-list').append(el('p', 'prompt-empty', '保存常用提示词，点击即可复制。'));
+  for (const p of model.prompts) {
+    const row = el('div', 'prompt-row'), copy = el('button', 'prompt-copy'); copy.title = p.body; copy.append(icon('copy'), el('span', '', p.title));
+    copy.onclick = () => perform(async () => { await call('copy-prompt', p.id); toast('已复制指令，在 Muse 输入框粘贴即可'); });
+    const remove = el('button', 'icon-button'); remove.append(icon('trash')); remove.setAttribute('aria-label', `删除指令 ${p.title}`); remove.title = '删除指令';
+    remove.onclick = () => openDeletePrompt(p); row.append(copy, remove); $('#prompt-list').append(row);
+  }
+  const a = active();
+  $('#active-name').textContent = a?.name || 'Muse 工作区';
+  $('#verification').hidden = !a?.verificationConfigured; $('#verification').disabled = busy;
+  $('.version').textContent = 'v' + (model.version || '1.0.1');
+  const website = model.platforms?.find(p => p.id === a?.platformId)?.url || model.website;
+  try { $('#page-url').textContent = new URL(page.id === a?.id && page.url ? page.url : website).hostname; } catch { $('#page-url').textContent = website; }
+  $('#welcome').hidden = Boolean(a) || taskPanel; $('#page-error').hidden = !a || !page.error || taskPanel;
+  $('#task-panel').hidden = !taskPanel; $('#tasks-button').classList.toggle('selected', taskPanel);
+  $('#task-count').textContent = (model.tasks || []).filter(t => !['completed', 'cancelled'].includes(t.status)).length;
+  if (taskPanel) renderTasks();
+  $('#error-detail').textContent = page.error || '';
+  for (const id of ['reload', 'home', 'save', 'zoom-in', 'zoom-out', 'zoom-reset']) $('#' + id).disabled = !a || busy;
+  $('#back').disabled = !a || !page.canBack || busy; $('#forward').disabled = !a || !page.canForward || busy;
+  $('#zoom-reset').textContent = Math.round((page.zoom || 1) * 100) + '%';
+  $('#status-dot').className = 'status-dot' + (page.error ? ' error' : a?.savedAt ? ' saved' : '');
+  $('#status-text').textContent = page.error ? '网络连接失败 · 可以刷新重试' : page.loading ? '正在加载网页…' : a ? (a.savedAt ? `登录数据已保存 · ${date(a.savedAt)}` : '完成网页登录后，登录数据会自动保存') : '准备好添加第一个账号';
+}
+async function perform(fn) {
+  if (busy) return;
+  busy = true; $('#add-account').disabled = true; $('#first-account').disabled = true; render();
+  try { await fn(); } catch (err) { toast(err.message, true); }
+  finally { busy = false; $('#add-account').disabled = false; $('#first-account').disabled = false; render(); }
+}
+function field(label, { id, value = '', placeholder = '', textarea = false, maxLength, help = '' }) {
+  const wrapper = el('label', 'field', label), input = el(textarea ? 'textarea' : 'input'); input.id = id; input.value = value; input.placeholder = placeholder;
+  if (maxLength) input.maxLength = maxLength;
+  wrapper.append(input); if (help) wrapper.append(el('small', '', help)); return wrapper;
+}
+async function showDialog(title, contents, action, confirm = '保存', danger = false) {
+  switchingDialog = true;
+  try {
+    await call('overlay', true);
+    $('#dialog-title').textContent = title; $('#dialog-body').replaceChildren(...contents); $('#dialog-error').hidden = true;
+    $('#dialog').classList.remove('batch-dialog');
+    $('#confirm').textContent = confirm; $('#confirm').className = 'primary' + (danger ? ' danger' : ''); $('#confirm').disabled = false;
+    $('#cancel').disabled = false; $('#dialog-close').disabled = false;
+    dialogSaving = false;
+    modalAction = action;
+    if (!$('#dialog').open) $('#dialog').showModal();
+    await call('overlay', true);
+    const firstInput = $('#dialog-body input, #dialog-body textarea'); if (firstInput) firstInput.focus(); else $('#cancel').focus();
+  } finally {
+    switchingDialog = false;
+  }
+}
+function closeDialog() { if (dialogSaving) return; $('#dialog').close(); }
+function syncOverlay() { return call('overlay', taskPanel || switchingDialog || $('#dialog').open); }
+$('#dialog').addEventListener('close', () => { syncOverlay().catch(err => toast(err.message, true)); });
+$('#dialog').addEventListener('cancel', event => { if (dialogSaving) event.preventDefault(); });
+$('#dialog-close').onclick = closeDialog; $('#cancel').onclick = closeDialog;
+$('#confirm').onclick = async () => {
+  if (dialogSaving || $('#confirm').disabled) return;
+  dialogSaving = true;
+  $('#confirm').disabled = true; $('#cancel').disabled = true; $('#dialog-close').disabled = true; $('#dialog-error').hidden = true;
+  try { await modalAction(); $('#dialog').close(); }
+  catch (err) { $('#dialog-error').textContent = err.message; $('#dialog-error').hidden = false; }
+  finally { dialogSaving = false; $('#confirm').disabled = false; $('#cancel').disabled = false; $('#dialog-close').disabled = false; }
+};
+function openAccount(a) {
+  const fields = [field('账号名称', { id: 'account-name-input', value: a?.name || '', placeholder: '例如：主账号 / 创作账号', maxLength: 100 }),
+    field('备注（可选）', { id: 'account-note-input', value: a?.note || '', placeholder: '邮箱、用途等，方便辨认', maxLength: 500 }),
+    field('收验证码链接（可选，加密保存）', { id: 'verification-url-input', placeholder: a?.verificationConfigured ? '已保存，留空保留；输入新链接替换' : 'https://...', maxLength: 4096 }),
+    el('p', 'dialog-info', '只需要填写一个名称。密码和验证码直接在 Muse 网页中输入。')];
+  const profile = a?.profile || { role: '', skills: [], instructions: '', enabled: true, maxOpenTasks: 3 };
+  const roleFields = el('details', 'settings-details'); roleFields.open = true; roleFields.append(el('summary', '', '账号职责与 AI 分配'),
+    field('职责 / 用途', { id: 'account-role', value: profile.role, maxLength: 100, placeholder: '例如：资料调研、文案写作、编程开发' }),
+    field('能力标签（用逗号分隔）', { id: 'account-skills', value: profile.skills.join('，'), maxLength: 1000, placeholder: '例如：调研，检索，research', help: '这是你设定的分工，AI 根据这些标签挑选账号。' }),
+    field('工作要求（每次任务自动附加）', { id: 'account-instructions', value: profile.instructions, maxLength: 4000, textarea: true, placeholder: '例如：给出可核对的来源，区分事实和推测。' }),
+    field('自动分配的待办上限', { id: 'account-capacity', value: String(profile.maxOpenTasks), help: '达到上限后，AI 自动分配会选择其他账号。明确指定账号的单条任务仍可排队。' }),
+    checkField('接收并执行任务', 'account-enabled', profile.enabled));
+  roleFields.querySelector('#account-capacity').type = 'number'; roleFields.querySelector('#account-capacity').min = '1'; roleFields.querySelector('#account-capacity').max = '50'; fields.push(roleFields);
+  if (!a) fields.unshift(selectField('网站', 'account-platform', model.platforms.map(p => ({ value: p.id, name: p.name })), 'muse'));
+  if (a) {
+    const check = el('label', 'checkbox-field'), input = el('input'); input.type = 'checkbox'; input.id = 'account-confirmed'; input.checked = a.confirmed;
+    check.append(input, el('span', '', '已登录可用（自动随 Muse 会话更新，也可手动调整）')); fields.push(check);
+    if (a.verificationConfigured) fields.push(checkField('清除已保存的验证码链接', 'clear-verification', false));
+    const remove = el('button', 'danger-link'); remove.type = 'button'; remove.append(icon('trash'), document.createTextNode('删除这个账号…')); remove.onclick = () => openDeleteAccount(a); fields.push(remove);
+  }
+  showDialog(a ? '编辑账号' : '添加 Muse 账号', fields, async () => {
+    const data = { name: $('#account-name-input').value, note: $('#account-note-input').value, verificationURL: $('#verification-url-input').value, clearVerificationLink: $('#clear-verification')?.checked === true, profile: { role: $('#account-role').value, skills: $('#account-skills').value.split(/[,，\n]/).map(s=>s.trim()).filter(Boolean), instructions: $('#account-instructions').value, enabled: $('#account-enabled').checked, maxOpenTasks: Number($('#account-capacity').value) }, ...(!a ? { platformId: $('#account-platform').value } : {}) };
+    model = await call(a ? 'update' : 'add', a ? { ...data, id: a.id, confirmed: $('#account-confirmed').checked } : data);
+    if (!a) { taskPanel = false; } render(); toast(a ? '账号信息已保存' : '账号空间已创建，请在右侧网页登录');
+  }, a ? '保存修改' : '创建并打开').catch(err => toast(err.message, true));
+}
+function openDeleteAccount(a) {
+  showDialog('删除账号', [el('p', 'dialog-info', `删除“${a.name}”及其本地 Cookie、网站存储和会话备份。此操作不会删除 Muse 网站上的账号。需要使用时必须重新登录。`)],
+    async () => { model = await call('remove', a.id); render(); toast('账号及其登录数据已删除'); }, '删除账号', true).catch(err => toast(err.message, true));
+}
+function openDeletePrompt(p) {
+  showDialog('删除常用指令', [el('p', 'dialog-info', `删除“${p.title}”？`)], async () => { model = await call('prompt-delete', p.id); render(); }, '删除指令', true).catch(err => toast(err.message, true));
+}
+$('#add-account').onclick = () => openAccount(); $('#first-account').onclick = () => openAccount(); $('#search').oninput = render;
+$('#import-accounts').onclick = () => showDialog('批量导入账号', [field('一行一个账号', { id: 'account-import-text', textarea: true, maxLength: 1000000, placeholder: '邮箱----收验证码链接', help: '保留邮箱中的 + 别名。重复导入会更新同一账号的收码链接，保留其登录态。链接加密保存，不会放入备注或账号列表接口。' })], async () => { const result = await call('import-accounts', $('#account-import-text').value); $('#account-import-text').value = ''; render(); toast(`导入完成：新增 ${result.added}，更新 ${result.updated}`); }, '导入账号').catch(err => toast(err.message, true));
+$('#verification').onclick = () => perform(() => call('open-verification', model.activeId));
+$('#open-studio').onclick = () => perform(async () => {
+  const res = await call('open-studio');
+  toast(res.online ? `已在浏览器打开视频创作台：${res.url}` : `已尝试打开 ${res.url}（若尚未启动创作台，请先运行 museAPI-video/start-with-manager.ps1）`);
+});
+$('#settings').onclick = () => {
+  const platformId = active()?.platformId || 'muse', platform = model.platforms.find(p => p.id === platformId);
+  const contents = [selectField('网站配置', 'settings-platform', model.platforms.map(p => ({ value: p.id, name: p.name })), platformId), field('网页入口', { id: 'website-input', value: platform?.url || model.website, maxLength: 2048, help: '修改后点击首页按钮应用；该网站的账号登录数据继续保留。' })];
+  const addWebsite = el('button', 'text-button', '新增网站配置…'); addWebsite.onclick = openPlatform; contents.push(addWebsite);
+  const apiDetails = el('details', 'settings-details'), apiSummary = el('summary', '', '外部 AI 接入（API / MCP）'); apiDetails.append(apiSummary);
+  const enabled = checkField('启用本地 API，仅监听 127.0.0.1', 'api-enabled', model.automation.enabled);
+  const allow = checkField('允许自动点击网页发送按钮', 'allow-submit', model.automation.allowSubmit);
+  const autoApprove = checkField('自动单次审批 Muse 工具权限请求（拦截高危操作）', 'api-auto-approve', model.automation.autoApprove !== false);
+  const maxConc = field('最大并发执行账号数（1–10）', { id: 'api-max-concurrency', value: String(model.automation.maxConcurrency || 5), maxLength: 2, help: '多账号并行等待回答的数量上限，默认 5。' });
+  maxConc.querySelector('input').type = 'number'; maxConc.querySelector('input').min = '1'; maxConc.querySelector('input').max = '10';
+  const promptModeField = selectField('自动交付提示词策略', 'api-prompt-mode', [
+    { value: 'auto', name: '智能模式（Muse 用自然提示词，其他网站用标记边界）' },
+    { value: 'natural', name: '纯自然提示词（避免触发 Muse 安全拒答）' },
+    { value: 'marked', name: '强制边界标记（兼容旧版自定义网站）' }
+  ], model.automation.promptMode || 'auto');
+  const studioUrlField = field('视频创作台地址（museAPI-video）', { id: 'api-studio-url', value: model.automation.studioUrl || 'http://127.0.0.1:8787', maxLength: 2048, help: `兼容接口地址：${model.api?.compatBaseUrl || 'http://127.0.0.1:17462/compat/muse2api'}（使用同一 API 令牌，无需导出 Cookie）` });
+  apiDetails.append(enabled, field('API 端口', { id: 'api-port', value: String(model.automation.port), maxLength: 5 }), allow, autoApprove, maxConc, promptModeField, studioUrlField, el('p', 'dialog-info', '默认准备模式只填入提示词。网页输入和发送规则在下方配置；任务与账号管理通过带令牌的本地接口调用。'));
+  const copy = el('button', 'secondary', '复制 API 令牌'); copy.onclick = () => call('copy-api-key').then(() => toast('API 令牌已复制，请保存到 AI 客户端配置')).catch(err => toast(err.message, true)); apiDetails.append(copy);
+  const mcp = el('button', 'secondary', '复制 MCP 接入配置'); mcp.onclick = () => call('copy-mcp-config').then(() => toast('已复制配置，含本机路径和 API 令牌。粘贴到可信的 AI 客户端。')).catch(err => toast(err.message, true)); apiDetails.append(mcp, el('p', 'dialog-info', '先启用 API 并保存，再复制 MCP 配置。AI 可识别账号职责、预览批量分配、读取最近对话和查询任务状态。'));
+  contents.push(apiDetails);
+  const rules = el('details', 'settings-details'); rules.append(el('summary', '', '网页操作规则（自动化适配）'), field('输入框 CSS 选择器', { id: 'composer-selector', value: platform?.adapter?.composerSelector || '', placeholder: '例如 textarea[data-testid="prompt"]', maxLength: 1000 }), field('发送按钮 CSS 选择器', { id: 'submit-selector', value: platform?.adapter?.submitSelector || '', placeholder: '例如 button[data-testid="send"]', maxLength: 1000 }), el('p', 'dialog-info', '应在真实登录后的网页确认选择器。留空时，任务会提示需要配置，不会猜测并提交。')); contents.push(rules);
+  const checkRules = el('button', 'secondary', '检测当前网页（不发送）'), ruleStatus = el('p', 'dialog-info'); ruleStatus.setAttribute('aria-live', 'polite'); checkRules.onclick = async () => { checkRules.disabled = true; try { const r = await call('adapter-check', { platformId: $('#settings-platform').value, composerSelector: $('#composer-selector').value, submitSelector: $('#submit-selector').value }); ruleStatus.textContent = r.composerAvailable ? `已找到输入框。${r.sendAvailable ? '发送按钮可用。' : '空草稿时发送按钮可能尚未显示。'}` : '没有找到输入框，请先登录并检查网页规则。'; } catch(e) { ruleStatus.textContent = e.message; } finally { checkRules.disabled = false; } }; rules.append(checkRules, ruleStatus);
+  contents.push(el('p', 'dialog-info', '本地数据目录'), el('span', 'data-path', model.dataPath));
+  contents.push(el('p', 'dialog-info', '升级自动备份目录'), el('span', 'data-path', model.backupPath || ''), el('p', 'dialog-info', '程序与账号数据分开保存。升级会先备份全部账号数据，继续沿用同一账号 UUID 与浏览器目录。不要删除数据目录；网站使登录令牌失效时仍需重新验证。'));
+  const open = el('button', 'secondary'); open.append(icon('folder'), document.createTextNode('打开数据目录')); open.onclick = () => call('open-data').catch(err => toast(err.message, true)); contents.push(open);
+  contents.push(el('p', 'dialog-info', '登录态会随 Cookie 变化、账号切换和正常退出自动保存。网站登录过期或主动退出登录后，需要再次验证。'));
+  showDialog('设置', contents, async () => { model = await call('settings', { platformId: $('#settings-platform').value, website: $('#website-input').value, adapter: { composerSelector: $('#composer-selector').value, submitSelector: $('#submit-selector').value }, automation: { enabled: $('#api-enabled').checked, port: Number($('#api-port').value), allowSubmit: $('#allow-submit').checked, autoApprove: $('#api-auto-approve').checked, maxConcurrency: Number($('#api-max-concurrency').value) || 5, promptMode: $('#api-prompt-mode').value, studioUrl: $('#api-studio-url').value } }); render(); toast('网站与 AI 接入设置已保存'); }).then(() => {
+    $('#settings-platform').onchange = () => { const p = model.platforms.find(p => p.id === $('#settings-platform').value); $('#website-input').value = p.url; $('#composer-selector').value = p.adapter?.composerSelector || ''; $('#submit-selector').value = p.adapter?.submitSelector || ''; };
+  }).catch(err => toast(err.message, true));
+};
+function checkField(label, id, value) { const check = el('label', 'checkbox-field'), input = el('input'); input.type = 'checkbox'; input.id = id; input.checked = value; check.append(input, el('span', '', label)); return check; }
+function selectField(label, id, options, value) { const field = el('label', 'field', label), select = el('select'); select.id = id; for (const item of options) { const option = el('option', '', item.name); option.value = item.value; select.append(option); } select.value = value || options[0]?.value || ''; field.append(select); return field; }
+function openPlatform() {
+  showDialog('新增网站配置', [field('网站名称', { id: 'platform-name', maxLength: 100, placeholder: '例如：其他 AI 网站' }), field('HTTPS 网页入口', { id: 'platform-url', maxLength: 2048, placeholder: 'https://...' })], async () => { model = await call('platform-add', { name: $('#platform-name').value, url: $('#platform-url').value }); render(); toast('网站配置已添加，创建账号时可选择'); }).catch(err => toast(err.message, true));
+}
+const taskNames = { pending: '等待执行', running: '执行中', waiting_response:'正在收集结果', ready: '已填入 · 待发送', needs_attention: '需要处理', submitted: '已提交 · 待确认', completed: '已完成', cancelled: '已取消', failed: '执行失败' };
+function renderTasks() {
+  const team = teamTab === 'accounts';
+  $('#tasks-tab').setAttribute('aria-selected', String(!team)); $('#team-tab').setAttribute('aria-selected', String(team));
+  $('#tasks-tab').tabIndex = team ? -1 : 0; $('#team-tab').tabIndex = team ? 0 : -1;
+  $('#task-list').hidden = team; $('#team-list').hidden = !team; $('#task-filter-label').hidden = team; $('#sync-sessions').hidden = !team; $('#apply-roles').hidden = !team; $('#archive-tasks').hidden = team;
+  $('#api-status').textContent = model.api?.running ? `AI 接口已启用 · ${model.api.baseUrl}${model.automation?.autoApprove !== false ? ' · 权限自动单次审批已开' : ''}` : 'AI 接口未启用 · 可在设置中开启';
+  $('#new-task').disabled = !model.accounts.length;
+  $('#batch-tasks').disabled = !model.accounts.length;
+  if (team) { renderTeam(); return; }
+  const filter = $('#task-filter'); filter.replaceChildren(); for (const item of [{ id: '', name: '全部账号' }, ...model.accounts]) { const option = el('option', '', item.name); option.value = item.id; filter.append(option); } filter.value = taskFilter;
+  $('#task-list').replaceChildren();
+  const filtered = (model.tasks || []).filter(t => !taskFilter || t.accountId === taskFilter);
+  if (!filtered.length) $('#task-list').append(el('div', 'task-empty', '还没有任务。安排一条任务，或批量分配不同任务。'));
+  for (const t of [...filtered].reverse()) {
+    const row = el('article', 'task-row'); row.dataset.id = t.id;
+    const heading = el('div', 'task-heading');
+    const titleWrap = el('div', '');
+    const titleEl = el('h3', '', t.title);
+    titleWrap.append(titleEl);
+    const badges = el('span', 'task-badges');
+    if (t.kind === 'video') badges.append(el('span', 'task-badge kind-video', '视频'));
+    else if (t.kind === 'image') badges.append(el('span', 'task-badge kind-image', '图片'));
+    if (t.source === 'studio') badges.append(el('span', 'task-badge src-studio', '视频创作台'));
+    else if (t.source === 'deepseek') badges.append(el('span', 'task-badge src-deepseek', 'DeepSeek'));
+    if (badges.childNodes.length) titleEl.append(badges);
+    const stateLabel = (t.kind === 'video' || t.kind === 'image') && t.status === 'waiting_response' && t.progress
+      ? `${taskNames[t.status]} ${t.progress}%`
+      : (taskNames[t.status] || t.status);
+    heading.append(titleEl, el('span', 'task-state state-' + t.status, stateLabel));
+    const account = model.accounts.find(a => a.id === t.accountId);
+    const blocked = t.status === 'pending' && new Date(t.scheduledAt).getTime() <= Date.now() && model.tasks.some(o=>o.accountId===t.accountId && ['running','waiting_response','ready','submitted','needs_attention'].includes(o.status));
+    row.append(heading, el('p', 'task-meta', `${account?.name || '账号已删除'} · ${account?.profile?.role || '未设定职责'} · ${date(t.scheduledAt)} · ${t.mode === 'execute' ? '自动执行并收集结果' : t.mode === 'submit' ? '自动提交' : '准备提示词'}`), el('p', 'task-prompt', t.prompt), el('p', 'task-message', blocked ? '等待该账号现有草稿或任务确认后执行' : t.message));
+    if (t.assignmentReason) row.append(el('p', 'assignment-reason', '分配理由：' + t.assignmentReason));
+    if (t.instructions) { const requirements = el('details', 'task-requirements'); requirements.append(el('summary', '', '本次附加的工作要求'), el('p', 'task-prompt', t.instructions)); row.append(requirements); }
+    if (t.result) row.append(el('p', 'task-result', '任务结果：' + t.result));
+    else if(t.partialResult) { const progress=el('details','task-requirements'); progress.append(el('summary','','查看当前进度'),el('p','task-prompt',t.partialResult));row.append(progress); }
+    const actions = el('div', 'task-actions');
+    if (t.mediaResult?.path) {
+      const playBtn = el('button', 'secondary', t.mediaResult.kind === 'video' ? '播放视频' : '查看图片');
+      playBtn.onclick = () => perform(async () => { await call('open-media', t.mediaResult.path); });
+      const revealBtn = el('button', 'secondary', '定位文件');
+      revealBtn.onclick = () => perform(async () => { await call('reveal-media', t.mediaResult.path); });
+      actions.append(playBtn, revealBtn);
+    }
+    if (account) { const open = el('button', 'secondary', '打开账号'); open.onclick = () => perform(async () => { taskPanel = false; await syncOverlay(); model = await call('select', t.accountId); render(); }); actions.append(open); }
+    if (account && t.mode === 'execute' && ['waiting_response', 'needs_attention', 'failed'].includes(t.status)) { const workerBtn = el('button', 'secondary', '打开执行窗口'); workerBtn.onclick = () => perform(async () => { await call('open-worker', t.accountId); }); actions.append(workerBtn); }
+    if (account && t.execution?.conversationURL) { const chatBtn = el('button', 'secondary', '查看原对话'); chatBtn.onclick = () => perform(async () => { taskPanel = false; await syncOverlay(); model = await call('open-task-chat', t.id); render(); }); actions.append(chatBtn); }
+    if (['needs_attention', 'failed', 'ready'].includes(t.status)) { const retry = el('button', 'secondary', '重试'); retry.onclick = () => perform(async () => { model = await call('task-action', { id: t.id, action: 'retry' }); render(); }); actions.append(retry); }
+    if (['ready', 'submitted', 'needs_attention'].includes(t.status)) { const complete = el('button', 'secondary', '确认完成'); complete.onclick = () => perform(async () => { model = await call('task-action', { id: t.id, action: 'complete' }); render(); }); actions.append(complete); }
+    if (['pending', 'running', 'waiting_response', 'needs_attention', 'ready', 'failed'].includes(t.status)) { const cancel = el('button', 'text-button', ['running', 'waiting_response'].includes(t.status) ? '停止' : '取消'); cancel.onclick = () => perform(async () => { model = await call('task-action', { id: t.id, action: 'cancel' }); render(); }); actions.append(cancel); }
+    row.append(actions); $('#task-list').append(row);
+  }
+}
+function renderTeam() {
+  const list = $('#team-list'); list.replaceChildren();
+  list.append(el('p', 'team-intro', '职责和标签是可修改的工作分工。AI 可以结合它们、当前队列和网页最近对话，选择合适账号。'));
+  if (!model.accounts.length) { list.append(el('p', 'task-empty', '先添加并登录账号，再设置各自职责。')); return; }
+  for (const a of model.accounts) {
+    const row = el('article', 'team-row'); row.dataset.id = a.id;
+    const identity = el('div', 'team-identity');
+    identity.append(el('h3', '', a.profile?.role || '尚未设定职责'), el('p', 'team-email', a.name));
+    if (typeof a.quota?.weekly_used_pct === 'number') {
+      const left = Math.max(0, 100 - a.quota.weekly_used_pct);
+      identity.append(el('span', 'quota-pill', `周额度剩余 ${left}%${a.quota.weekly_reset ? ' · 重置 ' + a.quota.weekly_reset : ''}`));
+    }
+    if (a.healthStatus === 'restricted') {
+      identity.append(el('span', 'status-pill restricted', '受限 / 异常已跳过'));
+    } else if (a.cooldown?.cooling) {
+      identity.append(el('span', 'status-pill cooling', `冷却中 · 剩 ${Math.ceil(a.cooldown.remainingSeconds / 60)} 分钟`));
+    } else if (a.quotaEval?.depleted) {
+      identity.append(el('span', 'status-pill depleted', '周额度已耗尽'));
+    }
+    const skills = el('div', 'team-skills'); skills.append(el('p', '', (a.profile?.skills || []).join(' · ') || '编辑职责后，AI 可按标签选择这个账号。'), el('p', 'team-availability' + (a.availability?.canAssign === false ? ' warn' : ''), a.availability?.reason || '等待配置'));
+    const current = (model.tasks || []).filter(t=>t.accountId===a.id && !['completed','cancelled'].includes(t.status));
+    const work = el('div', 'team-work'); work.append(el('strong', '', `${a.workload?.open || 0} 条待办`), el('p', '', current.length ? current.slice(0,2).map(t=>`${taskNames[t.status]}：${t.title}`).join('\n') : '暂无已分配任务'));
+    const actions = el('div', 'team-actions');
+    const edit = el('button', 'secondary', '编辑职责'); edit.setAttribute('aria-label', `编辑职责 ${a.name}`); edit.onclick=()=>openAccount(a);
+    const quotaBtn = el('button', 'secondary', '刷新额度'); quotaBtn.onclick = () => perform(async () => { const res = await call('check-quota', { accountId: a.id, force: true }); model = res.state; render(); toast(`${a.name} 周额度剩余 ${Math.max(0, 100 - (res.quota?.weekly_used_pct ?? 0))}%`); });
+    actions.append(edit, quotaBtn);
+    if (a.healthStatus === 'restricted' || a.cooldown?.cooling || a.healthStatus === 'auth_expired') {
+      const resetBtn = el('button', 'secondary', '解除冷却');
+      resetBtn.onclick = () => perform(async () => { model = await call('reset-account-health', a.id); render(); toast(`已重置「${a.name}」的冷却与异常状态`); });
+      actions.append(resetBtn);
+    }
+    const inspect = el('button', 'text-button', '查看任务'); inspect.onclick=()=>{taskFilter=a.id;teamTab='tasks';renderTasks();};
+    actions.append(inspect);
+    row.append(identity,skills,work,actions);list.append(row);
+  }
+}
+function roleOptions() { return [{ value: '', name: '按提示词与负载选择' }, ...[...new Set(model.accounts.map(a=>a.profile?.role).filter(Boolean))].map(role=>({value:role,name:role}))]; }
+async function openBatch() {
+  let nextIndex = 0, preview = null, revision = 0;
+  const rows = el('div', 'batch-rows'), schedule = field('统一执行时间（可选，留空立即执行）', { id:'batch-scheduled' }); schedule.querySelector('input').type='datetime-local';
+  const mode = selectField('执行方式', 'batch-mode', [{value:'execute',name:'自动完成并收集结果'},{value:'prepare',name:'只准备草稿'},{value:'submit',name:'只发送，不收集结果'}], model.automation.allowSubmit?'execute':'prepare');
+  const previewBox = el('div','batch-preview');previewBox.setAttribute('aria-live','polite');
+  const previewButton = el('button','secondary','预览分配'), addRow = el('button','text-button','添加一条不同任务');
+  const requestId = crypto.randomUUID();
+  const invalidate = () => { revision++; preview = null; previewBox.replaceChildren(); $('#confirm').disabled = true; };
+  const renumber = () => [...rows.children].forEach((row, i) => row.querySelector('h3').textContent = `任务 ${i+1}`);
+  function add() {
+    const index=nextIndex++, row=el('section','batch-row');row.dataset.index=index;
+    const heading=el('div','batch-row-heading');heading.append(el('h3','',`任务 ${index+1}`));const remove=el('button','text-button','移除');remove.onclick=()=>{row.remove();renumber();invalidate();};heading.append(remove);
+    const choices=el('div','batch-choices');choices.append(selectField('账号','batch-account-'+index,[{value:'',name:'自动选择合适账号'},...model.accounts.map(a=>({value:a.id,name:`${a.profile?.role || '未分工'} · ${a.name}`}))],''),selectField('用途','batch-type-'+index,roleOptions(),''));
+    row.append(heading,choices,field('任务内容',{id:'batch-prompt-'+index,textarea:true,maxLength:20000,placeholder:'给这个账号的具体任务；每一行可以不同。'}));row.addEventListener('input',invalidate);row.addEventListener('change',invalidate);rows.append(row);renumber();invalidate();
+  }
+  const read = () => { const scheduledAt=$('#batch-scheduled').value?new Date($('#batch-scheduled').value).toISOString():undefined;return [...rows.children].map(row=>{const i=row.dataset.index;return{prompt:$('#batch-prompt-'+i).value,accountId:$('#batch-account-'+i).value || undefined,taskType:$('#batch-type-'+i).value,mode:$('#batch-mode').value,...(scheduledAt?{scheduledAt}:{})};}); };
+  addRow.onclick=add;schedule.addEventListener('input',invalidate);mode.addEventListener('change',invalidate);
+  previewButton.onclick=async()=>{const requestedRevision=revision;const current=()=>requestedRevision===revision&&$('#dialog').open&&rows.isConnected;previewButton.disabled=true;try { const jobs=read(), plan=await call('task-plan',{tasks:jobs});if(!current())return;previewBox.replaceChildren(el('h3','',plan.canDispatch?'分配预览':'有任务尚未找到可用账号'));for(const a of plan.assignments){const p=el('div','batch-preview-row');p.append(el('strong','',`任务 ${a.index+1} → ${a.accountName || '未分配'}`),el('p','',a.reason));previewBox.append(p);}preview=plan.canDispatch?{tasks:jobs.map((j,i)=>({...j,accountId:plan.assignments[i].accountId}))}:null;$('#confirm').disabled=!preview;} catch(e){if(current()){preview=null;previewBox.replaceChildren(el('p','form-error',e.message));$('#confirm').disabled=true;}}finally{previewButton.disabled=false;}};
+  await showDialog('批量分配不同任务',[el('p','dialog-info','每条任务分别匹配职责与负载。先预览分配；所有任务都有可用账号才加入队列。'),rows,addRow,schedule,mode,previewButton,previewBox],async()=>{if(!preview)throw new Error('请先预览分配');const result=await call('task-batch',{requestId,tasks:preview.tasks});toast(`已分配 ${result.tasks.length} 条不同任务`);teamTab='tasks';taskFilter='';render();},'加入任务队列');
+  $('#dialog').classList.add('batch-dialog');add();add();
+}
+$('#tasks-tab').onclick=()=>{teamTab='tasks';renderTasks();};$('#team-tab').onclick=()=>{teamTab='accounts';renderTasks();};
+for(const id of ['tasks-tab','team-tab'])$('#'+id).onkeydown=e=>{if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();const target=$('#'+(id==='tasks-tab'?'team-tab':'tasks-tab'));target.click();target.focus();}};
+$('#task-filter').onchange=()=>{taskFilter=$('#task-filter').value;renderTasks();};
+$('#ai-settings').onclick=()=>$('#settings').click();
+$('#batch-tasks').onclick=()=>openBatch().catch(e=>toast(e.message,true));
+$('#apply-roles').onclick=()=>perform(async()=>{const result=await call('profile-presets');toast(`已设置 ${result.assigned} 个账号的推荐职责，保留 ${result.preserved} 个已有分工`);});
+$('#sync-sessions').onclick=()=>perform(async()=>{const res=await call('sync-sessions');model=res.state;render();toast(`登录态校准完成：有效 ${res.summary.loggedIn} 个，未登录/过期 ${res.summary.notLoggedIn} 个`);});
+$('#tasks-button').onclick = () => { taskPanel = !taskPanel; syncOverlay().then(render).catch(err => toast(err.message, true)); };
+$('#archive-tasks').onclick = () => perform(async () => { model = await call('task-clear', { statuses: ['completed', 'cancelled', 'failed'] }); render(); toast('已清理已完成、取消和失败的历史任务'); });
+$('#new-task').onclick = () => {
+  const scheduled = field('执行时间（可选，留空立即执行）', { id: 'task-scheduled' }); scheduled.querySelector('input').type = 'datetime-local';
+  showDialog('安排账号任务', [selectField('执行账号', 'task-account', [{value:'',name:'按用途和负载自动分配'},...model.accounts.map(a => ({ value: a.id, name: `${a.profile?.role || '未分工'} · ${a.name}` }))], ''), selectField('任务用途','task-type',roleOptions(),''), field('任务标题（可选）', { id: 'task-title', maxLength: 100 }), field('发送给 Muse 的提示词', { id: 'task-prompt', textarea: true, maxLength: 20000 }), scheduled, selectField('执行方式', 'task-mode', [{value:'execute',name:'自动完成并收集结果'},{ value: 'prepare', name: '只准备草稿' }, { value: 'submit', name: '只发送，不收集结果' }], model.automation.allowSubmit?'execute':'prepare')], async () => { model = await call('task-add', { accountId: $('#task-account').value || undefined, taskType:$('#task-type').value, title: $('#task-title').value || undefined, prompt: $('#task-prompt').value, scheduledAt: $('#task-scheduled').value ? new Date($('#task-scheduled').value).toISOString() : undefined, mode: $('#task-mode').value }); render(); toast('任务已加入队列'); }, '加入队列').catch(err => toast(err.message, true));
+};
+$('#add-prompt').onclick = () => showDialog('添加常用指令', [field('指令标题', { id: 'prompt-title', placeholder: '例如：整理创意方案', maxLength: 100 }), field('指令内容', { id: 'prompt-body', placeholder: '输入常用提示词…', textarea: true, maxLength: 10000 })],
+  async () => { model = await call('prompt-save', { title: $('#prompt-title').value, body: $('#prompt-body').value }); render(); toast('常用指令已保存'); }).catch(err => toast(err.message, true));
+for (const id of ['back', 'forward', 'reload', 'home']) $('#' + id).onclick = () => perform(() => call('navigate', id));
+$('#retry').onclick = () => perform(() => call('navigate', 'reload'));
+$('#save').onclick = () => perform(async () => { model = await call('save'); render(); toast('当前账号登录数据已保存'); });
+for (const [id, delta] of [['zoom-out', -.1], ['zoom-in', .1], ['zoom-reset', 0]]) $('#' + id).onclick = () => perform(() => call('zoom', delta));
+window.muse.onState(data => { if (data.activeId !== model.activeId) page = {}; model = data; render(); });
+window.muse.onPage(data => { if (data.id === model.activeId) { page = data; render(); } });
+window.muse.onNotice(message => toast(message, true));
+call('state').then(data => { model = data; render(); }).catch(err => toast('无法读取账号列表：' + err.message, true));

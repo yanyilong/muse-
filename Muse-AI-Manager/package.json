@@ -1,0 +1,54 @@
+{
+  "name": "muse-ai-manager",
+  "version": "1.5.0",
+  "description": "Muse AI 多账号桌面管理器，独立保存登录态",
+  "main": "src/main.js",
+  "private": true,
+  "author": "Muse AI Manager",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/*.test.js",
+    "test:integration": "node scripts/integration-test.js",
+    "test:automation": "node scripts/automation-test.js",
+    "test:upgrade": "node scripts/import-upgrade-test.js",
+    "test:dispatch": "node scripts/dispatch-test.js",
+    "build": "electron-builder --win portable --x64",
+    "test:results": "node scripts/results-test.js"
+  },
+  "devDependencies": {
+    "electron": "44.7.0",
+    "electron-builder": "26.15.3",
+    "playwright": "1.64.0"
+  },
+  "build": {
+    "appId": "local.muse.ai.manager",
+    "productName": "Muse AI Manager",
+    "directories": {
+      "output": "../release"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "bridge/**/*",
+      "package.json"
+    ],
+    "asar": true,
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "signExecutable": false
+    },
+    "portable": {
+      "artifactName": "Muse-AI-Manager-${version}-Windows.exe",
+      "requestExecutionLevel": "user"
+    }
+  }
+}
