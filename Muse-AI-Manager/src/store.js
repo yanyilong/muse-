@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const {isNotice,verified}=require('./claim-proof');
 const { randomUUID } = require('node:crypto');
 const { normalizeProfile, ROLE_PRESETS } = require('./account-profile');
 const { normalizedJobs, requestFingerprint, planTasks } = require('./dispatch');
@@ -35,6 +36,7 @@ class Store {
       website: 'https://muse.ai/',
       activeId: null,
       accounts: [],
+      accountDisplayOrder: [],
       prompts: [],
       tasks: [],
       batches: [],
@@ -75,10 +77,21 @@ class Store {
       loaded.batches ||= [];
       for (const a of loaded.accounts) { a.platformId ||= 'muse'; a.profile = normalizeProfile(a.profile); }
       const accountIds = new Set(loaded.accounts.map(a => a.id));
+      loaded.accountDisplayOrder = Array.isArray(loaded.accountDisplayOrder)
+        ? [...new Set(loaded.accountDisplayOrder.filter(id => accountIds.has(id)))] : [];
       for (const task of loaded.tasks) {
         if (!accountIds.has(task.accountId) && ['pending', 'running', 'waiting_response'].includes(task.status)) {
           task.status = 'cancelled';
           task.message = '账号已删除';
+        }
+        if(isNotice(task)&&!verified(task)&&task.execution?.baselineIds&&task.execution.baselineHadExactNotice!==false&&
+           (task.submittedAt||task.execution?.stage==='sending'||task.execution?.stage==='awaiting_response')){
+          task.legacySubmittedAt=task.submittedAt||task.legacySubmittedAt||null;
+          task.submittedAt=null;
+          task.execution={...task.execution,stage:'legacy_unverified',candidateURL:task.execution.conversationURL||task.execution.candidateURL,conversationURL:null};
+          if(['waiting_response','running'].includes(task.status))task.status='needs_attention';
+          task.errorCode='SUBMISSION_UNCONFIRMED';
+          task.message='旧版只记录了点击，无法确认通知送达；不会自动重发，请检查执行窗口和 GitHub 回执。';
         }
         if (task.status === 'running') {
           if (task.mode === 'execute' && task.execution?.baselineIds) {
@@ -121,8 +134,18 @@ class Store {
     this.commit(next); return a;
   }
   select(id) { this.account(id); const next = this.get(); next.activeId = id; this.commit(next); }
+  reorderAccountDisplay(order) {
+    const next = this.get();
+    const ids = new Set(next.accounts.map(a => a.id));
+    if (!Array.isArray(order) || order.length !== ids.size || new Set(order).size !== ids.size || order.some(id => !ids.has(id))) {
+      throw new Error('账号列表已更新，无法保存顺序，请重试');
+    }
+    next.accountDisplayOrder = [...order];
+    this.commit(next);
+  }
   remove(id) {
     this.account(id); const next = this.get(); next.accounts = next.accounts.filter(a => a.id !== id);
+    next.accountDisplayOrder = next.accountDisplayOrder.filter(accountId => accountId !== id);
     if (next.activeId === id) next.activeId = next.accounts[0]?.id || null;
     this.commit(next);
   }
@@ -258,7 +281,7 @@ class Store {
     this.commit(next); return { assigned, preserved: next.accounts.length - assigned };
   }
   planTasks(data, options) { return planTasks(this.get(), normalizedJobs(data), options); }
-  addTaskBatch(data) {
+  addTaskBatch(data, trustedClaimController = null) {
     const jobs = normalizedJobs(data), fingerprint = requestFingerprint(jobs);
     const requestId = text(data.requestId || randomUUID(), 100, '批次请求 ID'); if (!requestId) throw new Error('请提供批次请求 ID');
     const existing = (this.state.batches || []).find(b => b.requestId === requestId);
@@ -275,6 +298,7 @@ class Store {
     const tasks = plan.assignments.map(a => ({
       id: randomUUID(),
       batchId,
+      ...(trustedClaimController ? { claimController: trustedClaimController } : {}),
       accountId: a.accountId,
       title: a.job.title,
       prompt: a.job.prompt,
@@ -339,6 +363,10 @@ class Store {
       throw new Error('该账号已有其他在途任务，请先处理该任务再重试');
     }
     if (action === 'retry' && ['needs_attention', 'failed'].includes(task.status) && task.mode === 'execute' && task.execution?.baselineIds && task.execution?.stage !== 'not_sent') {
+      if(isNotice(task)&&!verified(task)){
+        if(task.execution.stage==='legacy_unverified')throw Error('旧记录没有可核对的发送证据，不会重发；请查看现有会话和 GitHub 回执');
+        return this.updateTask(id,{status:'waiting_response',responseTimeoutCount:0,errorCode:null,responseDeadline:new Date(Date.now()+75000).toISOString(),message:'仅继续检查原通知，不会重发'});
+      }
       return this.updateTask(id, { status: 'waiting_response', responseTimeoutCount: 0, errorCode: null, responseDeadline: new Date(Date.now() + (task.responseTimeoutSeconds || 600) * 1000).toISOString(), message: '继续收集已发送任务的结果，不重复发送' });
     }
     if (action === 'retry') {

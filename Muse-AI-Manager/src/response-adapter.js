@@ -39,7 +39,23 @@ async function responseSnapshot(contents, adapter = {}) {
       const hasNotBusy = Boolean(e.querySelector('[aria-busy="false"]'));
       const posOk = !pos || ['single', 'last'].includes(pos);
       const finalState = role === 'assistant' && posOk && !streaming && !stopVisible && hasCopy && (hasNotBusy || !e.querySelector('[aria-busy]'));
-      return { id: e.getAttribute('data-message-id') || 'row-' + i, role, text: extractText(e).slice(0, 220000), finalState };
+      let delivery = null, text = extractText(e);
+      if (role === 'user') {
+        const uncertain = /^(?:未确认送达|未送达|发送失败|发送未确认|Not delivered|Delivery unconfirmed|Failed to send|Message not sent|Sending failed)[.。!！]?$/i;
+        const success = /^(?:已送达|发送成功|Delivered|Sent|Message sent)[.。!！]?$/i;
+        const labels = [...e.querySelectorAll('[role="alert"],[role="status"],[data-testid*="delivery"],[data-message-status],button[aria-label],span')];
+        const nodeValues = n => [n?.innerText,n?.getAttribute('aria-label'),n?.getAttribute('data-message-status')].filter(Boolean).map(s=>s.trim());
+        const next = e.nextElementSibling;
+        if(next && !next.hasAttribute('data-message-role') && !next.hasAttribute('data-message-item') &&
+           nodeValues(next).some(v=>uncertain.test(v)||success.test(v)))labels.push(next);
+        const statuses=labels.flatMap(nodeValues);
+        const marker=text.match(/(?:^|\\s)(未确认送达|未送达|发送失败|发送未确认|Not delivered|Delivery unconfirmed|Failed to send|Message not sent|Sending failed)[.。!！]?$/i);
+        if(marker || statuses.some(v=>uncertain.test(v)))delivery='unconfirmed';
+        else if(statuses.some(v=>success.test(v)))delivery='delivered';
+        if(marker)text=text.slice(0,marker.index).trim();
+        else if(delivery==='delivered')text=text.replace(/(?:^|\\s)(?:已送达|发送成功|Delivered|Sent|Message sent)[.。!！]?$/i,'').trim();
+      }
+      return { id: e.getAttribute('data-message-id') || 'row-' + i, role, text: text.slice(0, 220000), finalState, delivery };
     });
     if (!messages.length && config.responseSelector) {
       try {

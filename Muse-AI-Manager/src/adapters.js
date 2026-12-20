@@ -190,8 +190,9 @@ function collectTaskFiles(task) {
 
 // The platform configuration supplies selectors. Keep all website interaction
 // here so a future Muse UI change never changes account/session management.
-async function prepareTask(contents, task, adapter, { signal, runId = randomUUID(), natural = false } = {}) {
+async function prepareTask(contents, task, adapter, { signal, runId = randomUUID(), natural = false, nativeSend = null, nativeComposer = null } = {}) {
   checkStopped(signal);
+  if (nativeComposer) return nativeComposer({prompt:wirePrompt(task,{natural}),composerSelector:adapter.composerSelector,runId});
   if (!adapter.composerSelector?.trim()) return { status: 'needs_attention', message: '请在设置中配置该网站的输入框选择器，并先完成网页登录。' };
   if (task.mode !== 'prepare' && !adapter.submitSelector?.trim()) return { status: 'needs_attention', message: '自动提交需要先配置发送按钮选择器。' };
   const deadline = Date.now() + 15000;
@@ -258,10 +259,11 @@ async function prepareTask(contents, task, adapter, { signal, runId = randomUUID
       submitSelector: adapter.submitSelector,
       submit: task.mode !== 'prepare',
       restoreOnly: task.restoreOnly === true,
-      hasAttachments: files.length > 0
+      hasAttachments: files.length > 0,
+      nativeSend: typeof nativeSend === 'function'
     });
 
-    return await abortable(contents.executeJavaScript(`(async () => {
+    const answer = await abortable(contents.executeJavaScript(`(async () => {
       const config = ${payload};
       const stopped = () => window.__museManagerStoppedRuns?.has(config.runId);
       const cancelled = { status: 'cancelled', message: '任务已停止' };
@@ -308,9 +310,12 @@ async function prepareTask(contents, task, adapter, { signal, runId = randomUUID
         return { status: 'needs_attention', preparedDraft, message: '发送按钮不可用，提示词已填入但未发送。' };
       }
       if (stopped()) return cancelled;
+      if (config.nativeSend) return { status: 'native_send_ready', preparedDraft };
       button.click();
       return { status: 'submitted', sentPrompt: config.prompt, message: '已点击网页发送按钮。此状态不代表 Muse 已完成任务，请在网页确认结果。' };
     })()`), signal);
+    if (answer?.status === 'native_send_ready' && nativeSend) return nativeSend({prompt,composerSelector:adapter.composerSelector,submitSelector:adapter.submitSelector,runId});
+    return answer;
   } finally {
     signal?.removeEventListener('abort', cancel);
   }

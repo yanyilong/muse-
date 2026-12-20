@@ -34,6 +34,18 @@ const { readAccountQuota } = require('./quota-adapter');
 const { createMuse2ApiCompat } = require('./muse2api-compat');
 const { inspectMuseSessionCookies } = require('./session-check');
 const { tryAutoApprove } = require('./auto-approve');
+const { createClaims, controllerJob, SOURCE } = require('../relay/managed-claims');
+const { NAME, UUID } = require('../relay/claim-notice');
+const {createIssueWatcher,PACE}=require('../relay/issue-watcher');
+const {createGitWatcher}=require('../relay/git-watcher');
+const {createElectronGithubFetch}=require('../relay/github-transport');
+const {isNotice,normalized,address,explicitFailure,provisional,independentlyReloaded,verified,noticeDeliveryState}=require('./claim-proof');
+const proofTriedAt=new Map();
+const {nativeNoticeEnter,diagnoseComposer}=require('./native-notice-enter');
+const {createGithubTokenVault}=require('./github-token-vault');
+let claims, issueWatcher, issueTimer, gitWatcher, githubTokenVault;
+const claimResuming = new Set();
+const claimLabels = {'confirming-delivery':'已尝试按回车，等待网页确认消息','queued':'通知已排队，等待接单',claimed:'GitHub 已确认领单','not-pending':'任务当前不待领','delivery-blocked':'通知遇到阻塞','sent-awaiting-claim':'已发送，待领单','replied-awaiting-claim':'已回复，尚无 GitHub 领单回执','not-queued':'未发送','submission-uncertain':'投递结果不明，未自动重发','already-queued-or-uncertain':'已存在投递记录','manager-record-unavailable':'原通知记录不在任务列表，未自动重发'};
 const { evaluateAccountQuota, isAccountCoolingDown } = require('./dispatch');
 
 const testing = !app.isPackaged && Boolean(process.env.MUSE_TEST_DATA);
@@ -335,7 +347,7 @@ function tryFailoverTask(task, code, message = '', { skipCooldown = false } = {}
 }
 
 async function maybeAutoApprove(task, contents, platform) {
-  if (store.get().automation?.autoApprove === false) return;
+  if (task.source === SOURCE || task.source === 'github-claim-notice' || store.get().automation?.autoApprove === false) return;
   if (!isMuse(platform?.url || '')) return;
   const now = Date.now();
   if (now - (lastAutoApprove.get(task.accountId) || 0) < 2500) return;
@@ -512,7 +524,7 @@ async function executionContents(id, expectedTask) {
   const trackUrl = url => {
     try {
       const task = store.get().tasks.find(t => t.accountId === id && ['running', 'waiting_response'].includes(t.status) && t.execution?.stage !== 'not_sent');
-      if (task && new URL(url).origin === new URL(platform.url).origin && task.execution?.conversationURL !== url) {
+      if (task && !isNotice(task) && new URL(url).origin === new URL(platform.url).origin && task.execution?.conversationURL !== url) {
         store.updateTask(task.id, { execution: { ...task.execution, conversationURL: url } });
       }
     } catch {}
@@ -523,7 +535,7 @@ async function executionContents(id, expectedTask) {
   let target = platform.url;
   const awaiting = store.get().tasks.find(t => t.accountId === id && ['waiting_response', 'needs_attention'].includes(t.status) && t.execution?.stage !== 'not_sent');
   try {
-    const saved = awaiting?.execution?.conversationURL;
+    const saved = isNotice(awaiting) ? (verified(awaiting)?.url||awaiting?.execution?.candidateURL) : awaiting?.execution?.conversationURL;
     if (saved && normalizeURL(saved) && new URL(saved).origin === new URL(platform.url).origin) target = saved;
   } catch {}
   worker.webContents.loadURL(target).catch(() => {});
@@ -861,6 +873,7 @@ async function dispatchAPI(method, route, data, params) {
     const attentionCount = s.tasks.filter(t => t.status === 'needs_attention').length;
     return {
       product: 'muse-ai-manager',
+      claimNoticeNoAutoApprove: true,
       version: app.getVersion(),
       accountCount: s.accounts.length,
       taskCount: s.tasks.length,
@@ -939,7 +952,7 @@ async function dispatchAPI(method, route, data, params) {
       const t = store.task(task[1]), p = store.platform(store.account(t.accountId).platformId);
       if (!testing && win && !win.isDestroyed()) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
       await select(t.accountId);
-      const url = t.execution?.conversationURL;
+      const url = isNotice(t)?verified(t)?.url:t.execution?.conversationURL;
       if (url && new URL(url).origin === new URL(p.url).origin) await views.get(t.accountId).webContents.loadURL(url).catch(() => {});
       return { opened: true, taskId: t.id, accountId: t.accountId, conversationURL: url || p.url };
     });
@@ -976,7 +989,7 @@ async function pumpTasks() {
       if (task.mode === 'execute') {
         const manual = views.get(account.id)?.webContents;
         if (manual && !manual.isDestroyed() && !manual.isLoading()) {
-          const observed = await wait(bounded(observePage(manual, platform.adapter, 20000), 5000, '当前网页未响应，未发送任务')); live();
+          const observed = await wait(bounded(observePage(manual, isNotice(task)?{composerSelector:platform.adapter?.composerSelector}:platform.adapter, 20000), 5000, '当前网页未响应，未发送任务')); live();
           const expectedPrompt = wirePrompt(task, { natural });
           if (observed.draft?.trim() && observed.draft !== expectedPrompt && observed.draft !== task.preparedDraft) {
             store.updateTask(task.id, { status: 'needs_attention', execution: { stage: 'not_sent' }, message: '网页已有其他草稿，已保留。请先处理或清空输入框，再重试该任务。' }); broadcast(); return;
@@ -1027,16 +1040,64 @@ async function pumpTasks() {
             promptStyle: (natural || isMediaTask) ? 'natural' : 'marked',
             sentPrompt: wirePrompt(task, { natural }),
             baselineIds: baseline.messages.map(m => m.id),
+            ...(isNotice(task)?{baselineHadExactNotice:baseline.messages.some(m=>m.role==='user' && normalized(m.text)===normalized(wirePrompt(task,{natural}))),candidateURL:contents.getURL()}:{}),
             ...(isMediaTask ? { baselineMediaSources, baselineAgentCount, baselineAttachmentCount } : {}),
-            conversationURL: contents.getURL()
+            ...(!isNotice(task)?{conversationURL:contents.getURL()}:{})
           },
           responseDeadline: new Date(Date.now() + (task.responseTimeoutSeconds || (isMediaTask ? 900 : 600)) * 1000).toISOString()
         });
       }
       const prepTimeoutMs = isMediaTask && task.attachments?.length ? 95000 : 65000;
-      const result = await wait(bounded(prepareTask(contents, task, platform.adapter || {}, { signal: run.controller.signal, runId: run.runId, natural: natural || isMediaTask }), prepTimeoutMs, '网页执行超时；可能已经发送，重试只会检查结果以避免重复'));
+      const nativeComposer=isNotice(task) ? async input=>{
+        if(account.platformId!=='muse'||!isMuse(platform.url))return {status:'needs_attention',message:'GitHub 派单回车发送仅支持 Muse 的已授权执行窗口'};
+        const worker=executionWindows.get(account.id);
+        const prior=BrowserWindow.getFocusedWindow();
+        const wasVisible=worker&&!worker.isDestroyed()&&worker.isVisible();
+        const wasMinimized=worker&&!worker.isDestroyed()&&worker.isMinimized();
+        let lostFocus=false;
+        const interrupted=()=>{lostFocus=true;};
+        const correctWindow=()=>Boolean(!lostFocus&&!quitting&&taskIsLive(task.id,'running')&&worker&&!worker.isDestroyed()&&!contents.isDestroyed()&&
+          executionWindows.get(account.id)===worker&&worker.museWorkerAccount===account.id&&worker.webContents===contents&&address(contents.getURL(),platform.url));
+        try{
+          return await nativeNoticeEnter(contents,{...input,origin:new URL(platform.url).origin},{
+            signal:run.controller.signal,
+            ensureFocus:async()=>{
+              if(!correctWindow())return false;
+              if(worker.isMinimized())worker.restore();
+              if(!worker.isVisible())worker.show();
+              if(!worker.isFocused())worker.focus();
+              if(!contents.isFocused())contents.focus();
+              const until=Date.now()+800;
+              while(correctWindow()&&(!worker.isFocused()||!contents.isFocused())&&Date.now()<until)await new Promise(r=>setTimeout(r,40));
+              if(!correctWindow()||!worker.isFocused()||!contents.isFocused())return false;
+              worker.on('blur',interrupted);
+              return true;
+            },
+            onWait:phase=>{
+              if(correctWindow()) {
+                store.updateTask(task.id,{message:phase==='send'?'草稿已准备，等待网页解锁，尚未按回车发送（最多 12 秒）':'输入框暂不可编辑，正在等待网页解锁（最多 12 秒）'});
+                broadcast();
+              }
+            },
+            checkWindow:()=>correctWindow()&&worker.isVisible()&&worker.isFocused()&&contents.isFocused()
+          });
+        } finally {
+          if(worker&&!worker.isDestroyed())worker.removeListener('blur',interrupted);
+          if(worker&&!worker.isDestroyed()&&worker.isFocused()) {
+            if(!wasVisible&&!worker.museInteractive)worker.hide();
+            else if(wasMinimized)worker.minimize();
+            if(prior&&prior!==worker&&!prior.isDestroyed()&&prior.isVisible()&&!prior.isMinimized())prior.focus();
+          }
+        }
+      } : null;
+      const result = await wait(bounded(prepareTask(contents, task, platform.adapter || {}, { signal: run.controller.signal, runId: run.runId, natural: natural || isMediaTask, nativeComposer }), prepTimeoutMs, '网页执行超时；可能已经发送，重试只会检查结果以避免重复'));
       live();
-      if (task.mode === 'execute' && result.status === 'submitted') {
+      if (isNotice(task) && result.status === 'submitted') {
+        store.updateTask(task.id,{status:'waiting_response',submittedAt:null,
+          execution:{...store.task(task.id).execution,stage:'verifying_notice',enterAttemptedAt:new Date().toISOString()},
+          responseDeadline:new Date(Date.now()+75000).toISOString(),
+          message:'已尝试按一次回车，正在确认通知是否实际出现在原对话；不自动重发'});
+      } else if (task.mode === 'execute' && result.status === 'submitted') {
         store.updateTask(task.id, {
           status: 'waiting_response',
           ...(isMediaTask ? { progress: 20 } : {}),
@@ -1056,7 +1117,9 @@ async function pumpTasks() {
     await workerPromise;
   } catch (err) {
     if (!run.controller.signal.aborted && taskIsLive(task.id, 'running')) {
-      store.updateTask(task.id, { status: 'failed', message: err.message }); broadcast();
+      const fresh=store.task(task.id);
+      const unknown=isNotice(fresh)&&fresh.execution?.stage==='sending';
+      store.updateTask(task.id,unknown?{status:'needs_attention',errorCode:'SUBMISSION_UNCONFIRMED',message:'可能已尝试发送；尚未确认通知，不会自动重发'}:{ status: 'failed', message: err.message }); broadcast();
     }
   } finally {
     taskRuns.delete(task.id); workerBusy = false; workerPromise = null; runningAccountId = null;
@@ -1266,6 +1329,43 @@ async function monitorMediaTask(task, contents, platform, expired) {
   }
 }
 
+// Check a freshly loaded page in the same account session, not the DOM
+// that just handled click (which can contain an optimistic local bubble).
+async function inspectPersistedNotice(task, platform, candidate) {
+  const rec=recordFor(task.accountId);
+  await rec.ready;
+  if (!taskIsLive(task.id,'waiting_response') || quitting) return null;
+  const winCheck=new BrowserWindow({show:false,width:1150,height:820,webPreferences:remotePreferences(rec.ses)});
+  winCheck.setMenu(null);
+  const wc=winCheck.webContents;
+  const guard=(event,...args)=>{
+    const url=typeof args[0]==='string'?args[0]:args[0]?.url;
+    if(!address(url,platform.url))event.preventDefault();
+  };
+  wc.setWindowOpenHandler(()=>({action:'deny'}));
+  wc.on('will-navigate',guard);wc.on('will-redirect',guard);
+  try {
+    await bounded(wc.loadURL(candidate.url),8000,'原对话暂不可读');
+    const deadline=Date.now()+4500;
+    do {
+      if (!taskIsLive(task.id,'waiting_response')||quitting) return null;
+      const snapshot=await bounded(responseSnapshot(wc,platform.adapter),2500,'原对话暂不可读');
+      const proof=independentlyReloaded(task,snapshot,platform.url,candidate);
+      if(proof)return proof;
+      if(explicitFailure(task,snapshot,platform.url))return {blocked:true};
+      if(snapshot.blocker||snapshot.url!==candidate.url)return null;
+      await new Promise(r=>setTimeout(r,300));
+    }while(Date.now()<deadline);
+  } catch {}
+  finally { if(!winCheck.isDestroyed())winCheck.destroy(); }
+  return null;
+}
+function stopUnverifiedNotice(task,blocker){
+  if(!taskIsLive(task.id,'waiting_response'))return;
+  store.updateTask(task.id,{status:'needs_attention',submittedAt:null,errorCode:'SUBMISSION_UNCONFIRMED',
+    message:'未确认通知实际送达；不会自动重发。请检查执行窗口和 GitHub 回执。'+(blocker?' '+blocker.message:'')});
+  proofTriedAt.delete(task.id);broadcast();setImmediate(pumpTasks);
+}
 async function monitorResponses() {
   if (!store || quitting || monitoring) return;
   monitoring = true;
@@ -1278,7 +1378,7 @@ async function monitorResponses() {
         const contents = await executionContents(task.accountId, { id: task.id, status: 'waiting_response' });
         if (!taskIsLive(task.id, 'waiting_response')) return;
         if (contents.isLoading()) {
-          if (expired) expireResponse(task, task.partialResult || '', true);
+          if (expired) {if(isNotice(task)&&!verified(task))stopUnverifiedNotice(task);else expireResponse(task, task.partialResult || '', true);}
           return;
         }
         const platform = store.platform(store.account(task.accountId).platformId);
@@ -1288,7 +1388,31 @@ async function monitorResponses() {
         }
         const snapshot = await bounded(responseSnapshot(contents, platform.adapter), 5000, '网页暂时没有响应');
         if (!taskIsLive(task.id, 'waiting_response')) return;
-        if (snapshot.url && snapshot.url !== task.execution?.conversationURL) {
+        if(isNotice(task)){
+          let proof=verified(task);
+          if(!proof){
+            if(expired||snapshot.blocker){stopUnverifiedNotice(task,snapshot.blocker);return;}
+            if(explicitFailure(task,snapshot,platform.url)){stopUnverifiedNotice(task,{message:'Muse 在本条消息下显示未确认送达或发送失败。'});return;}
+            const candidate=provisional(task,snapshot,platform.url);
+            if(!candidate || Date.now()-(proofTriedAt.get(task.id)||0)<7000)return;
+            proofTriedAt.set(task.id,Date.now());
+            if (task.execution?.candidateURL!==candidate.url) {
+              const execution=store.task(task.id).execution;
+              store.updateTask(task.id,{execution:{...execution,candidateURL:candidate.url}});
+            }
+            proof=await inspectPersistedNotice(task,platform,candidate);
+            if(!proof||!taskIsLive(task.id,'waiting_response'))return;
+            if(proof.blocked){stopUnverifiedNotice(task,{message:'Muse 在本条消息下显示未确认送达或发送失败。'});return;}
+            const execution=store.task(task.id).execution;
+            const submittedAt=new Date().toISOString();
+            store.updateTask(task.id,{submittedAt,execution:{...execution,stage:'awaiting_response',conversationURL:proof.url,verifiedNotice:proof},
+              responseDeadline:new Date(Date.now()+(task.responseTimeoutSeconds||600)*1000).toISOString(),
+              message:'已在独立加载的原对话确认通知，等待回答和 GitHub 领单回执'});
+            proofTriedAt.delete(task.id);broadcast();
+          }
+          if(snapshot.url!==proof.url){if(expired)expireResponse(task,task.partialResult||'',true);return;}
+        }
+        if (!isNotice(task) && snapshot.url && snapshot.url !== task.execution?.conversationURL) {
           try {
             if (new URL(snapshot.url).origin === new URL(platform.url).origin) {
               store.updateTask(task.id, { execution: { ...store.task(task.id).execution, conversationURL: snapshot.url } });
@@ -1313,7 +1437,9 @@ async function monitorResponses() {
         if (result.complete && (stable || (expired && !result.busy))) {
           clearAccountHealth(task.accountId);
           store.updateTask(task.id, { status: 'completed', result: result.text, resultTruncated: result.truncated, completedAt: new Date().toISOString(), message: '已自动收集本次任务的完整回答', completionEvidence: { kind: result.fallback ? 'website_finished_reply' : 'task_bound_reply', messageIds: result.messageIds }, execution: { ...store.task(task.id).execution, stage: 'completed' } });
-          responseProgress.delete(task.id); broadcast(); setImmediate(pumpTasks); return;
+          responseProgress.delete(task.id); broadcast(); setImmediate(pumpTasks);
+          if (task.claimController) setImmediate(() => continueClaim(task.id));
+          return;
         }
         if (expired || now > new Date(task.responseDeadline || task.createdAt).getTime()) {
           expireResponse(task, result.text, result.userSeen); return;
@@ -1322,7 +1448,7 @@ async function monitorResponses() {
           store.updateTask(task.id, { partialResult: result.text.slice(0, 20000), message: result.busy ? 'Muse 正在生成结果' : '正在等待完整交付物' }); progress.savedAt = now; broadcast();
         }
       } catch {
-        if (expired) expireResponse(task, task.partialResult || '', true);
+        if (expired) {if(isNotice(task)&&!verified(task))stopUnverifiedNotice(task);else expireResponse(task, task.partialResult || '', true);}
         /* A transient page reload is retried by the next bounded tick. */
       }
     }));
@@ -1339,8 +1465,27 @@ function register(action, handler, serialized = true) {
     queue = queue.then(run, run); return queue;
   });
 }
+async function continueClaim(id) {
+  if (quitting || claimResuming.has(id)) return;
+  let job;
+  try { job = store.task(id); } catch { return; }
+  if (!job.claimController || job.status !== 'completed' || job.claimDispatch) return;
+  claimResuming.add(id);
+  let outcome;
+  try { outcome = await claims.fromCompleted(job); }
+  catch (err) { outcome = {state:'blocked',error:err.message}; }
+  try {
+    if (!quitting) await serialize(() => {
+      if (!store.tasks().some(t => t.id === id)) return;
+      store.updateTask(id,{claimDispatch:outcome,message:'GitHub 派单：'+(claimLabels[outcome.state] || outcome.error || outcome.state)});
+      broadcast();
+    });
+  } catch (err) { notice('无法保存 GitHub 派单状态：'+err.message); }
+  finally { claimResuming.delete(id); }
+}
 function registerIPC() {
   register('state', () => state(), false);
+  register('account-display-reorder', order => { store.reorderAccountDisplay(order); broadcast(); return state(); });
   register('add', async data => { const a = store.add(data); updateAccountLink(a.id, data); broadcast(); await select(a.id); return state(); });
   register('update', data => { store.update(data.id, Object.fromEntries(['name', 'note', 'confirmed', 'profile'].filter(k => k in data).map(k => [k, data[k]]))); updateAccountLink(data.id, data); broadcast(); return state(); });
   register('profile-presets', () => { const result = store.assignRoles(); broadcast(); return result; });
@@ -1349,6 +1494,16 @@ function registerIPC() {
     const view = await ensureView(activeId), result = await observePage(view.webContents, { composerSelector: data.composerSelector, submitSelector: data.submitSelector }, 1000);
     return { composerAvailable: result.composerAvailable, sendAvailable: result.sendAvailable, sendControlMatched: result.sendControlMatched, sendEnabledNow: result.sendEnabledNow, state: result.state, title: result.title };
   });
+  register('claim-composer-check', async data => {
+    if(!activeId)throw Error('请先选择已登录的 Muse 账号，并打开该账号的执行窗口');
+    const account=store.account(activeId), platform=store.platform(account.platformId);
+    if(account.platformId!=='muse'||!isMuse(platform.url)||data?.platformId!==account.platformId)throw Error('请选择 Muse 平台和已登录的 Muse 账号');
+    const worker=executionWindows.get(account.id);
+    if(!worker||worker.isDestroyed()||!worker.isVisible()||worker.isMinimized())throw Error('请先打开当前 Muse 账号的执行窗口');
+    const selector=typeof data.composerSelector==='string'&&data.composerSelector.length<=1000?data.composerSelector:'';
+    if(!selector.trim())throw Error('请先填写 Muse 输入框规则');
+    return diagnoseComposer(worker.webContents,new URL(platform.url).origin,selector);
+  }, false);
   register('import-accounts', data => { const result = importAccounts(store, secrets, parseAccountImport(data)); broadcast(); return result; });
   register('open-verification', openVerification);
   register('select', async id => { await select(id); return state(); });
@@ -1356,7 +1511,7 @@ function registerIPC() {
   register('open-task-chat', async id => {
     const t = store.task(id), p = store.platform(store.account(t.accountId).platformId);
     await select(t.accountId);
-    const url = t.execution?.conversationURL;
+    const url = isNotice(t)?verified(t)?.url:t.execution?.conversationURL;
     if (url && new URL(url).origin === new URL(p.url).origin) await views.get(t.accountId).webContents.loadURL(url).catch(() => {});
     return state();
   });
@@ -1367,6 +1522,51 @@ function registerIPC() {
   register('task-add', data => { addTask(data); return state(); });
   register('task-plan', data => store.planTasks(data));
   register('task-batch', addTaskBatch);
+  register('claim-options', () => {
+    const options = claims.options();
+    const aliases = claims.aliases();
+    return {...options, issueWatch:issueWatcher?.status(), gitWatch:(()=>{
+      const g=gitWatcher?.status();
+      if(!g?.recent)return g;
+      return {...g,recent:g.recent.map(row=>{
+        if(!row.managerTaskId||row.state==='claimed')return row;
+        const t=store.tasks().find(j=>j.id===row.managerTaskId);
+        return {...row,state:noticeDeliveryState(t)};
+      })};
+    })(), mappings:publicAccounts().filter(a=>a.platformId==='muse').map(a=>({id:a.id,name:a.name,role:aliases[a.id] || ''}))};
+  }, false);
+  register('claim-token-status', () => githubTokenVault.status(), false);
+  register('claim-token-save', data => {
+    const status=githubTokenVault.save(data?.token);
+    gitWatcher.refresh();issueWatcher.refresh();
+    return status;
+  });
+  register('claim-token-clear', () => {
+    const status=githubTokenVault.clear();
+    gitWatcher.refresh();issueWatcher.refresh();
+    return status;
+  });
+  register('claim-configure', data => {
+    if (!Array.isArray(data) || data.length > 100) throw Error('账号映射格式错误');
+    const ids = new Set(publicAccounts().filter(a=>a.platformId==='muse').map(a=>a.id));
+    const assigned = data.filter(a=>a?.role);
+    if (assigned.some(a=>typeof a.role!=='string' || !NAME.test(a.role) || !UUID.test(a.id) || !ids.has(a.id)) ||
+      new Set(assigned.map(a=>a.id)).size !== assigned.length || new Set(assigned.map(a=>a.role)).size !== assigned.length) throw Error('GitHub 角色格式不正确或重复');
+    atomicWrite(path.join(root,'claim-relay.json'), JSON.stringify({accounts:Object.fromEntries(assigned.map(a=>[a.role,a.id]))},null,2));
+    return true;
+  });
+  register('claim-start', data => {
+    if (!store.get().automation.allowSubmit) throw Error('请在设置中开启网页发送');
+    const binding = claims.binding(data);
+    const result = store.addTaskBatch({tasks:[controllerJob(binding,data.brief)]},binding);
+    broadcast(); setImmediate(pumpTasks);
+    return {taskId:result.taskIds[0]};
+  });
+  register('claim-submit', async data => {
+    const binding = claims.binding(data);
+    const outcome = await claims.submit(binding,data.ref,data.operation);
+    return {...outcome,label:claimLabels[outcome.state] || outcome.state};
+  }, false);
   register('task-action', async data => { await taskAction(data); return state(); });
   register('task-clear', data => { clearTasks(data || {}); return state(); });
   register('task-archive', () => { archiveTasks(); return state(); });
@@ -1479,6 +1679,27 @@ else {
         waitTaskCompletion
       });
       api = new LocalAPI({ root, encryption: safeStorage, dispatch: dispatchAPI, rawDispatch: rawDispatchAPI });
+      const githubFetch=createElectronGithubFetch(session);
+      githubTokenVault=createGithubTokenVault(root,safeStorage);
+      const githubEnv=githubTokenVault.env;
+      claims = createClaims({root,accounts:publicAccounts,fetcher:githubFetch,env:githubEnv,manager:(route,body)=>{
+        const [pathname,query] = route.split('?');
+        return dispatchAPI(body ? 'POST' : 'GET',pathname,body || {},new URLSearchParams(query));
+      }, recover:(noticeId,accountId)=>{
+        const batch = (store.get().batches || []).find(b=>b.requestId===noticeId);
+        return store.tasks().find(t=>batch?.taskIds.includes(t.id) && t.accountId===accountId && t.source==='github-claim-notice' && t.title===noticeId)?.id;
+      }});
+      gitWatcher=createGitWatcher({root,claims,fetcher:githubFetch,env:githubEnv});
+      issueWatcher=createIssueWatcher({root,claims,fetcher:githubFetch,env:githubEnv,pause:()=>{
+        const file=path.join(root,'claim-git.json');
+        if(!fs.existsSync(file))return false;
+        try{return JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,'')).enabled===true;}
+        catch{return true;}
+      }});
+      const checkDispatch=()=>{gitWatcher.tick();issueWatcher.tick();};
+      issueTimer=setInterval(checkDispatch,PACE);
+      setImmediate(checkDispatch);
+      for (const job of store.tasks()) if (job.claimController && job.status==='completed' && !job.claimDispatch) setImmediate(() => continueClaim(job.id));
       Menu.setApplicationMenu(null); registerIPC(); await createWindow();
       configureAPI().catch(err => notice('本地 AI 接口无法启动：' + err.message));
       if (!testing) serialize(() => syncAllAccountSessions()).catch(() => {});
@@ -1492,6 +1713,7 @@ else {
     quitting = true;
     clearInterval(taskTimer);
     clearInterval(responseTimer);
+    clearInterval(issueTimer);
     flushAll().then(async () => {
       await api.stop();
       for (const id of popupWindows.keys()) closePopups(id);

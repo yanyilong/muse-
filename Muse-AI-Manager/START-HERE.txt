@@ -1,0 +1,43 @@
+Muse AI Manager 1.5.2 — 主控主动派单试用
+======================================
+
+升级：同一个 Windows 用户下，完全退出旧 Manager，把此 ZIP 解压到新目录。
+不要删旧版或账号数据；已在 Manager 里的账号无需重新添加。
+旧版和新版不要同时运行。此 ZIP 未签名，解压整个目录再运行 EXE。
+
+只做一次设置
+1. 在原任务仓 yanyilong/zhuge-team-tasks 准备一个专用 GitHub Issue，
+   记下编号。不要把令牌、任务正文或其他隐私贴到 Issue。
+2. 找到主控实际发 GitHub 评论所用的账号 ID：在它已经通过 GitHub CLI
+   登录的环境中运行 gh api user --jq '.id'。这个 ID 不是 Muse 邮箱。
+3. 把下列示例保存为 %APPDATA%\Muse-AI-Manager\claim-issue.json（UTF-8），
+   替换 Issue 号和数字账号 ID。角色名应和 Manager 现有绑定一致。
+   {"enabled":true,"issue":123,"authors":{"诸葛":12345678}}
+4. 对私有仓库，用仅限这个仓库、Contents 和 Issues 均为 Read-only
+   的令牌。不要把令牌交给主控。退出旧版，从新版目录打开 PowerShell，
+   运行这三行，再根据提示输入令牌：
+   $secure = Read-Host 'GitHub 只读令牌' -AsSecureString
+   $env:MUSE_TASKS_READ_TOKEN = [System.Net.NetworkCredential]::new('', $secure).Password
+   try { Start-Process -FilePath '.\Muse-AI-Manager.exe' } finally { Remove-Item Env:MUSE_TASKS_READ_TOKEN; Remove-Variable secure }
+5. 「任务与账号分工 → GitHub 派单」确认角色绑定、自动接收状态，设置中
+   启用「网页发送」。首次启动会把旧评论设为历史起点，不会补发旧单；
+   等接收就绪之后，再让主控发第一条新指令。
+
+以后每次：只在诸葛聊天窗口交代任务
+告诉它：按原流程写好任务卡、推送到 GitHub 默认分支。确认成功后，在
+专用 Issue 发一条新评论（两行，不加代码围栏），并换成真实提交 SHA：
+
+MUSE-DISPATCH-V1
+{"task":"tasks/示例.md","ref":"<此次完整40位SHA>","controller":"诸葛","member":"皮匠1"}
+
+用 UTF-8 文件保存这两行，GitHub CLI 可这样发：
+gh issue comment 123 --repo yanyilong/zhuge-team-tasks --body-file dispatch.txt
+主控用自己原有的仓库权限发评论，Manager 只读 GitHub，不代写评论。
+
+Windows 上保留 Manager 运行；旧 Muse 云端 Hook 不负责这条通知。
+先用新建的小任务测试，不要让旧 Hook 和新版同时处理同一张测试卡。
+Manager 显示已排队/聊天有回复不等于已领单；仍以 GitHub 领单回执为准。
+细节见 resources/app/relay/README.md；源码包则直接打开 relay/README.md。
+
+左侧「我的账号」：拖动账号旁的「⠿」排序，退出重开后仍保留。
+也可聚焦把手，用方向键上移或下移；搜索中请先清空搜索词。

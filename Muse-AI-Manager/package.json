@@ -1,6 +1,6 @@
 {
   "name": "muse-ai-manager",
-  "version": "1.5.0",
+  "version": "1.5.10",
   "description": "Muse AI 多账号桌面管理器，独立保存登录态",
   "main": "src/main.js",
   "private": true,
@@ -14,7 +14,8 @@
     "test:upgrade": "node scripts/import-upgrade-test.js",
     "test:dispatch": "node scripts/dispatch-test.js",
     "build": "electron-builder --win portable --x64",
-    "test:results": "node scripts/results-test.js"
+    "test:results": "node scripts/results-test.js",
+    "test:claim-ui": "node scripts/claim-ui-test.js"
   },
   "devDependencies": {
     "electron": "44.7.0",
@@ -31,6 +32,7 @@
       "src/**/*",
       "assets/**/*",
       "bridge/**/*",
+      "relay/**/*",
       "package.json"
     ],
     "asar": true,

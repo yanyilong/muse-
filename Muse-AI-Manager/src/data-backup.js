@@ -21,7 +21,7 @@ function protectUpgrade(root, appVersion) {
     const excluded = new Set([
       'LOCK', 'SingletonLock', 'SingletonCookie', 'SingletonSocket', 'lockfile', 'DevToolsActivePort',
       'Cache', 'Code Cache', 'GPUCache', 'GrShaderCache', 'DawnGraphiteCache', 'DawnWebGPUCache', 'GPUPersistentCache', 'ShaderCache',
-      'tmp-refs', 'generated-media'
+      'tmp-refs', 'generated-media', 'github-read-token.bin', 'github-read-token.bin.tmp'
     ]);
     try {
       fs.cpSync(root, backupPath, { recursive: true, errorOnExist: true, force: false,
