@@ -43,6 +43,40 @@ function sandbox(t){
  }};
  return {setup,setRoles,root,write,files,parents,blobs,state,add,writes,reads,make:()=>createGitWatcher(getOpts),advance:ms=>{time+=ms;}};
 }
+test('manual and controller dispatches read only their verified original assignment',async t=>{
+ const s=sandbox(t);
+ const a={...p(),controllerId:local(1),memberId:local(2)};
+ const job={id:local(3),accountId:a.memberId,title:'claim-abc',claimAssignment:a};
+ let calls=0;
+ const w=createGitWatcher({root:s.root,claims:{binding:()=>a,submit:async(binding,ref,operation)=>{
+  assert.equal(operation,'status');assert.equal(ref,a.ref);calls++;
+  return {noticeId:job.title,state:'claimed',taskStatus:'已领'};
+ }}});
+ assert.equal((await w.receipt(job)).taskStatus,'已领');
+ assert.equal(await w.receipt({...job,claimAssignment:{...a,controllerId:local(4)}}),null);
+ assert.equal(calls,1);
+});
+test('reconcile only the exact Git assignment via status, never requeue',async t=>{
+ const s=sandbox(t);s.setup();
+ const job={id:local(3),accountId:local(2),title:'claim-abc'};
+ const row={input:p(),controllerId:local(1),memberId:job.accountId,result:{noticeId:job.title,managerTaskId:job.id}};
+ s.write('claim-git-state.json',{repo:'yanyilong/muse-dispatch',branch:'main',controller:'诸葛',records:{one:row}});
+ let outcome={noticeId:job.title,state:'claimed'},calls=0;
+ const w=createGitWatcher({root:s.root,claims:{
+  binding:input=>{assert.deepEqual(input,p());return {controllerId:row.controllerId,memberId:row.memberId}},
+  submit:async(binding,ref,operation)=>{assert.equal(operation,'status');assert.equal(ref,p().ref);calls++;return outcome}
+ }});
+ assert.equal(await w.receipt({...job,accountId:local(4)}),null);
+ assert.equal(await w.receipt({...job,id:local(4)}),null);
+ assert.equal(calls,0);
+ assert.deepEqual(await w.receipt(job),outcome);
+ outcome={state:'claimed',noticeId:'different'};
+ assert.equal(await w.receipt(job),null);
+ outcome={state:'submission-uncertain',noticeId:job.title};
+ assert.equal(await w.receipt(job),null);
+ s.setup(false);
+ assert.equal(await w.receipt(job),null);assert.equal(calls,3);
+});
 test('off until enabled, skips old commands, catches up complete linear history, and restart cannot replay',async t=>{
  const s=sandbox(t),watch=s.make();assert.equal((await watch.tick()).state,'disabled');assert.equal(s.reads.length,0);
  s.setup();s.files[1][id(1)]=h(51);assert.equal((await watch.tick()).state,'ready');assert.equal(s.writes.length,0);

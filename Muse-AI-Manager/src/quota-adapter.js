@@ -16,39 +16,43 @@ function parseQuotaText(txt) {
       break;
     }
   }
+  // The two meters may load separately. Never use the extra meter as a
+  // fallback for a weekly percentage that has not appeared yet.
   const text = lines.join('\n');
-  let reset = /Weekly limit resets? on ([^\n]+)/i.exec(text);
-  if (!reset) {
-    reset = /(?:每(?:週|周|星期)|週|周)(?:上限|限額|限额|額度|额度)(?:會|会|將|将)?(?:於|于|在)\s*([^\n]+?)\s*(?:重設|重置)/.exec(text);
-  }
+  const extraAt = text.search(/(?:Additional|Extra|Fixed)\s+(?:tokens?|credits?|usage|quota|allowance)\b|(?:額外|额外|固定)的?\s*(?:使用量|(?:使用)?(?:额度|額度|限额|限額)|用量|词元|詞元|符元|符記|代幣|代币|令牌|憑證|凭证|tokens)/i);
+  const weekly = extraAt < 0 ? text : text.slice(0, extraAt);
+  const extra = extraAt < 0 ? '' : text.slice(extraAt);
+  const reset = /Weekly limit resets?\s+(?:on\s+)?([^\n]+)/i.exec(weekly)
+    || /(?:每[週周]|每星期|[週周])(?:上限|限額|限额|額度|额度)重[設设置](?:时间|時間)?\s*:\s*([^\n]+)/.exec(weekly)
+    || /(?:每[週周]|每星期|[週周])(?:上限|限額|限额|額度|额度)(?:會|会|將|将)?(?:於|于|在)\s*([^\n]+?)\s*重[設设置]/.exec(weekly);
   if (reset) out.weekly_reset = reset[1].trim();
 
-  const extraAt = lines.findIndex(ln => /^(?:(?:Additional|Extra)\s+tokens|(?:額外|额外)(?:的)?(?:词元|詞元|符元|符記|代幣|代币|令牌|憑證|凭证|tokens))/i.test(ln));
-  const splitAt = extraAt >= 0 ? extraAt : lines.length;
-
-  const pct = line => {
-    let m = /(\d+(?:\.\d+)?)\s*%\s*(?:used\b|已(?:使)?用)/i.exec(line);
-    if (!m) m = /已(?:使)?用\s*(\d+(?:\.\d+)?)\s*%/.exec(line);
+  const pct = section => {
+    const m = /(?:已(?:使)?用|used)\s*:?\s*(\d+(?:\.\d+)?)\s*%/i.exec(section)
+      || /(\d+(?:\.\d+)?)\s*%\s*(?:used\b|已(?:使)?用)/i.exec(section);
     if (!m) return null;
     const val = Number(m[1]);
     if (!Number.isFinite(val) || val < 0 || val > 100) return null;
-    return Number.isInteger(val) ? val : val;
+    return val;
   };
-
-  for (const ln of lines.slice(0, splitAt)) {
-    const v = pct(ln);
-    if (v !== null) { out.weekly_used_pct = v; break; }
-  }
-  for (const ln of lines.slice(splitAt)) {
-    const v = pct(ln);
-    if (v !== null) {
-      out.extra_used_pct = v;
-      const left = /\(([^)]+)\)/.exec(ln);
-      if (left) out.extra_left = left[1].trim();
-      break;
+  const weeklyPct = pct(weekly), extraPct = pct(extra);
+  if (weeklyPct !== null) out.weekly_used_pct = weeklyPct;
+  if (extraPct !== null) out.extra_used_pct = extraPct;
+  if (extra) {
+    // Read only the quantity and its unit, including when displayed on a
+    // separate line. Do not copy unrelated parenthesized settings text.
+    const amount = /\d[\d,]{0,24}(?:\.\d+)?(?:\s*(?:[亿億万萬千百]|million|billion|thousand|[kmb]))?(?:\s*[个個])?(?:\s*(?:词元|詞元|符元|符記|代幣|代币|令牌|憑證|凭证|tokens?|credits?|%))?/;
+    const left = new RegExp('(?:剩余|剩餘|余额|餘額|remaining|left)\\s*:?\\s*' + amount.source, 'i').exec(extra)
+      || new RegExp(amount.source + '\\s*(?:left|remaining)\\b', 'i').exec(extra);
+    if (left) out.extra_left = left[0].replace(/\s+/g, ' ').trim();
+    if (/Never expires|(?:永不|从不|從不)(?:過期|过期|到期)/i.test(extra)) out.extra_expires = 'never';
+    else if (/\bexpired\b|已(?:過期|过期|到期)/i.test(extra)) out.extra_expires = 'expired';
+    else {
+      const expiry = /(?:expires? on|(?:到期|过期|過期)(?:时间|時間)|有效期至)\s*:?\s*([^\n]+)/i.exec(extra);
+      if (expiry) out.extra_expires = expiry[1].trim();
     }
   }
-  if (/Never expires|永不過期|永不过期/i.test(text)) out.extra_expires = 'never';
+  if (extra && extraPct === null && !out.extra_left && out.extra_expires !== 'expired') out.extra_pending = true;
   out.found = typeof out.weekly_used_pct === 'number';
   out.checked_at = new Date().toISOString();
   return out;
@@ -86,7 +90,7 @@ const FIND_SETTINGS_TRIGGER_JS = `(() => {
 const FIND_SETTINGS_MENU_JS = `(() => {
   const visible = e => e && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
   const labels = ['Settings', '設定', '设置'];
-  const exact = e => labels.includes((e.textContent || '').trim());
+  const exact = e => labels.includes((e.textContent || '').trim().split(/\\s*(?:Ctrl|⌘|Command)/i)[0]);
   const b = [...document.querySelectorAll('[role=menuitem]')].find(e => visible(e) && (exact(e) || [...e.querySelectorAll('span,div')].some(exact)))
     || [...document.querySelectorAll('[role=menu] button,[role=menu] span,[role=menu] div')].find(e => visible(e) && exact(e));
   if (!b) return null;
@@ -97,23 +101,8 @@ const FIND_SETTINGS_MENU_JS = `(() => {
 const READ_DIALOG_TEXT_JS = `(() => {
   const d = [...document.querySelectorAll('[role=dialog],[aria-modal=true]')]
     .find(e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden');
-  return d ? (d.innerText || '') : '';
+  return d ? (d.innerText || '') : null;
 })()`;
-
-async function waitAndClick(contents, expr, errorMsg, { timeoutMs = 8000, signal } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    checkStopped(signal);
-    if (contents.isDestroyed()) throw new Error('网页窗口已关闭');
-    const pt = await abortable(contents.executeJavaScript(expr), signal);
-    if (pt) {
-      await clickCenter(contents, pt);
-      return true;
-    }
-    await abortable(new Promise(r => setTimeout(r, 180)), signal);
-  }
-  throw new Error(errorMsg);
-}
 
 async function readAccountQuota(contents, { timeoutMs = 12000, signal } = {}) {
   checkStopped(signal);
@@ -124,34 +113,44 @@ async function readAccountQuota(contents, { timeoutMs = 12000, signal } = {}) {
   }
   if (contents.isDestroyed() || contents.isLoading()) throw new Error('网页尚未加载完成，无法读取额度');
 
+  // A cold page may open the dialog directly or show a menu first. Observe
+  // both on every pass, and never click through an existing dialog.
+  let triggeredAt = 0, retried = false, selected = false, firstWeekly = 0;
+  const deadline = Date.now() + timeoutMs;
+  const inspect = expr => abortable(contents.executeJavaScript(expr), signal);
   try {
-    // Check if settings dialog is already open with usage info.
-    const existingText = await abortable(contents.executeJavaScript(READ_DIALOG_TEXT_JS), signal);
-    const existingParsed = parseQuotaText(existingText);
-    if (existingParsed.found) return existingParsed;
-
-    await waitAndClick(contents, FIND_SETTINGS_TRIGGER_JS, '找不到设置入口（Settings / 设置），请确认该账号已登录 Muse', { timeoutMs: 8000, signal });
-    await abortable(new Promise(r => setTimeout(r, 220)), signal);
-
-    // Some UI variants open Settings dialog directly without intermediate menu.
-    const directText = await abortable(contents.executeJavaScript(READ_DIALOG_TEXT_JS), signal);
-    const directParsed = parseQuotaText(directText);
-    if (directParsed.found) return directParsed;
-
-    await waitAndClick(contents, FIND_SETTINGS_MENU_JS, '设置菜单未出现「设置 / Settings」选项', { timeoutMs: 6000, signal });
-
-    const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       checkStopped(signal);
       if (contents.isDestroyed()) throw new Error('网页窗口已关闭');
-      const txt = await abortable(contents.executeJavaScript(READ_DIALOG_TEXT_JS), signal);
-      const parsed = parseQuotaText(txt);
-      if (parsed.found) return parsed;
-      await abortable(new Promise(r => setTimeout(r, 220)), signal);
+      const txt = await inspect(READ_DIALOG_TEXT_JS);
+      if (txt != null) {
+        const parsed = parseQuotaText(txt);
+        if (parsed.found) {
+          firstWeekly ||= Date.now();
+          if (parsed.extra_left || parsed.extra_expires === 'expired') return parsed;
+          // Some subscriptions only show weekly usage. Give the second
+          // meter a chance to render before accepting a weekly-only result.
+          if (Date.now() - firstWeekly >= 1500 && !parsed.extra_pending) return parsed;
+        }
+      } else if (!selected && !firstWeekly) {
+        const item = await inspect(FIND_SETTINGS_MENU_JS);
+        if (item) {
+          selected = await clickCenter(contents, item);
+        } else if (!triggeredAt || (!retried && Date.now() - triggeredAt >= 3000)) {
+          const trigger = await inspect(FIND_SETTINGS_TRIGGER_JS);
+          if (trigger && await clickCenter(contents, trigger)) {
+            retried = !!triggeredAt;
+            triggeredAt = Date.now();
+          }
+        }
+      }
+      await abortable(new Promise(r => setTimeout(r, 180)), signal);
     }
+    if (firstWeekly) throw new Error('固定额度尚未加载完成，请稍后刷新');
+    if (!triggeredAt && !selected) throw new Error('找不到设置入口，请确认该账号已登录 Muse');
     throw new Error('额度面板未读到有效周用量，请检查账号是否已登录');
   } finally {
-    await dismissQuotaUI(contents);
+    if (triggeredAt || selected) await dismissQuotaUI(contents);
   }
 }
 

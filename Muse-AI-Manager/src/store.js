@@ -1,4 +1,5 @@
 'use strict';
+const { parseQuotaText } = require('./quota-adapter');
 const fs = require('node:fs');
 const path = require('node:path');
 const {isNotice,verified}=require('./claim-proof');
@@ -75,7 +76,20 @@ class Store {
         loaded.aiSchemaVersion = 2;
       }
       loaded.batches ||= [];
-      for (const a of loaded.accounts) { a.platformId ||= 'muse'; a.profile = normalizeProfile(a.profile); }
+      for (const a of loaded.accounts) {
+        a.platformId ||= 'muse';
+        a.profile = normalizeProfile(a.profile);
+        // Upgrade the same cached observation without changing its age.
+        const q = a.quota;
+        if (a.platformId === 'muse' && q?.raw && (!q.extra_left || !q.weekly_reset)) {
+          const parsed = parseQuotaText(q.raw);
+          if (parsed.found && parsed.weekly_used_pct === q.weekly_used_pct) {
+            for (const field of ['weekly_reset', 'extra_left', 'extra_used_pct', 'extra_expires']) {
+              if (parsed[field] != null) q[field] ??= parsed[field];
+            }
+          }
+        }
+      }
       const accountIds = new Set(loaded.accounts.map(a => a.id));
       loaded.accountDisplayOrder = Array.isArray(loaded.accountDisplayOrder)
         ? [...new Set(loaded.accountDisplayOrder.filter(id => accountIds.has(id)))] : [];
@@ -281,7 +295,7 @@ class Store {
     this.commit(next); return { assigned, preserved: next.accounts.length - assigned };
   }
   planTasks(data, options) { return planTasks(this.get(), normalizedJobs(data), options); }
-  addTaskBatch(data, trustedClaimController = null) {
+  addTaskBatch(data, trustedClaimController = null, trustedAssignment = null) {
     const jobs = normalizedJobs(data), fingerprint = requestFingerprint(jobs);
     const requestId = text(data.requestId || randomUUID(), 100, '批次请求 ID'); if (!requestId) throw new Error('请提供批次请求 ID');
     const existing = (this.state.batches || []).find(b => b.requestId === requestId);
@@ -299,6 +313,7 @@ class Store {
       id: randomUUID(),
       batchId,
       ...(trustedClaimController ? { claimController: trustedClaimController } : {}),
+      ...(trustedAssignment ? { claimAssignment: trustedAssignment } : {}),
       accountId: a.accountId,
       title: a.job.title,
       prompt: a.job.prompt,

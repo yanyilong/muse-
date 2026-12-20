@@ -78,8 +78,8 @@ function render() {
       select.append(el('span', 'avatar', Array.from(a.name)[0].toUpperCase()));
       const info = el('span', 'account-info');
       const quotaLeft = typeof a.quota?.weekly_used_pct === 'number' ? ` · 周余 ${Math.max(0, 100 - a.quota.weekly_used_pct)}%` : '';
-      const healthHint = a.healthStatus === 'restricted' ? ' · 受限跳过' : a.cooldown?.cooling ? ` · 冷却 ${Math.ceil(a.cooldown.remainingSeconds / 60)}m` : a.quotaEval?.depleted ? ' · 额度耗尽' : '';
-      info.append(el('span', 'account-name', a.name), el('span', 'account-note', (a.profile?.role ? `${a.profile.role} · ${a.workload?.open || 0} 条待办${a.profile.enabled ? '' : ' · 暂停'}` : a.confirmed ? '已标记登录 · ' + (a.note || '独立空间') : a.note || '请在网页登录') + quotaLeft + healthHint)); select.append(info);
+      const healthHint = a.healthStatus === 'restricted' ? ' · 受限跳过' : a.cooldown?.cooling ? ` · 冷却 ${Math.ceil(a.cooldown.remainingSeconds / 60)}m` : a.quotaEval?.depleted ? ' · 周额度耗尽' : '';
+      info.append(el('span', 'account-name', a.name), el('span', 'account-note', (a.profile?.role ? `${a.profile.role} · ${a.workload?.open || 0} 条待办${a.profile.enabled ? '' : ' · 暂停'}` : a.confirmed ? '已标记登录 · ' + (a.note || '独立空间') : a.note || '请在网页登录') + quotaLeft + (fixedBalance(a.quota) ? ' · 固定 ' + fixedBalance(a.quota) : '') + healthHint)); select.append(info);
       select.onclick = () => perform(async () => { taskPanel = false; await syncOverlay(); model = await call('select', a.id); render(); });
       const edit = el('button', 'icon-button account-edit'); edit.append(icon('edit')); edit.setAttribute('aria-label', `编辑 ${a.name}`); edit.title = '编辑账号'; edit.onclick = () => openAccount(a);
       if (!query && list.length > 1) {
@@ -163,7 +163,35 @@ async function showDialog(title, contents, action, confirm = '保存', danger = 
   }
 }
 function closeDialog() { if (dialogSaving) return; $('#dialog').close(); }
-function syncOverlay() { return call('overlay', taskPanel || switchingDialog || $('#dialog').open); }
+function syncOverlay() { return call('overlay', !$('#team-board').hidden || taskPanel || switchingDialog || $('#dialog').open); }
+$('#board-from-tasks').onclick = () => $('#board-button').click();
+const teamBoardUI=createBoardView($('#team-board'),{
+  call, getAccounts:()=>model.accounts,
+  applyQuota(id, state) {
+    const next = state?.accounts.find(a => a.id === id);
+    const current = model.accounts.find(a => a.id === id);
+    if (!current || !next?.quota || Date.parse(current.quota?.checked_at) > Date.parse(next.quota.checked_at)) return;
+    current.quota = next.quota;
+    current.quotaEval = next.quotaEval;
+    current.availability = next.availability;
+    render();
+  },
+  exit:()=>{
+    $('.app').inert=false;
+    $(taskPanel ? '#board-from-tasks' : '#board-button').focus();
+    syncOverlay().catch(err=>toast(err.message,true));
+  }
+});
+$('#board-button').onclick=async()=>{
+  try {
+    await call('overlay',true);
+    $('.app').inert=true;
+    teamBoardUI.open();
+  } catch(err) {
+    teamBoardUI.close();
+    toast(err.message,true);
+  }
+};
 $('#dialog').addEventListener('close', () => { syncOverlay().catch(err => toast(err.message, true)); });
 $('#dialog').addEventListener('cancel', event => { if (dialogSaving) event.preventDefault(); });
 $('#dialog-close').onclick = closeDialog; $('#cancel').onclick = closeDialog;
@@ -262,6 +290,92 @@ function openPlatform() {
   showDialog('新增网站配置', [field('网站名称', { id: 'platform-name', maxLength: 100, placeholder: '例如：其他 AI 网站' }), field('HTTPS 网页入口', { id: 'platform-url', maxLength: 2048, placeholder: 'https://...' })], async () => { model = await call('platform-add', { name: $('#platform-name').value, url: $('#platform-url').value }); render(); toast('网站配置已添加，创建账号时可选择'); }).catch(err => toast(err.message, true));
 }
 const taskNames = { pending: '等待执行', running: '执行中', waiting_response:'正在收集结果', ready: '已填入 · 待发送', needs_attention: '需要处理', submitted: '已提交 · 待确认', completed: '已完成', cancelled: '已取消', failed: '执行失败' };
+// Link only the exact dispatch. A subsequent attempt may reuse the same path.
+function claimPairs(tasks) {
+  const notices = tasks.filter(t=>t.source==='github-claim-notice');
+  const byId = new Map(notices.map(t=>[t.id,t]));
+  const byTitle = new Map(notices.map(t=>[t.title,t]));
+  const pairs = new Map();
+  for (const controller of tasks) {
+    if (controller.source!=='github-claim-controller') continue;
+    const d = controller.claimDispatch;
+    const job = d?.managerTaskId ? byId.get(d.managerTaskId) : d?.noticeId && byTitle.get(d.noticeId);
+    if (job && (!d.noticeId || job.title===d.noticeId)) {
+      pairs.set(controller.id,job);
+      pairs.set(job.id,controller);
+    }
+  }
+  return pairs;
+}
+const claimTime = new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+function hasClaimReceipt(job) {
+  return job?.claimReceipt?.state==='claimed' && job.claimReceipt.noticeId===job.title;
+}
+function claimProgress(t, linked, open) {
+  const controller = t.source==='github-claim-controller' ? t : linked;
+  const job = t===controller ? linked : t;
+  const dispatch = controller?.claimDispatch;
+  const assignment = job?.claimAssignment;
+  const run = job?.execution || {};
+  const receipt = hasClaimReceipt(job)
+    ? job.claimReceipt : !job && dispatch?.state==='claimed' ? dispatch : null;
+  const failed = task=>['failed','needs_attention'].includes(task?.status);
+  const transferError = dispatch?.error || (['submission-uncertain','already-queued-or-uncertain','manager-record-unavailable'].includes(dispatch?.state) && !job && (controller.message || '未能核对原通知记录'));
+  const error = failed(controller) ? '主控撰写' : transferError ? '提交核对与转发' : !failed(job) ? null
+    : run.verifiedNotice ? '收集回复' : run.enterAttemptedAt || job.errorCode==='SUBMISSION_UNCONFIRMED' ? '网页确认'
+    : run.draftVerifiedAt ? '回车发送' : '草稿核对';
+  const problem = failed(controller) || transferError ? controller : job;
+  const cancelled = (job || controller).status==='cancelled';
+  const skipped = !job && (receipt || dispatch?.state==='not-pending');
+  const archived = !job && dispatch?.managerTaskId && !receipt;
+  const inactive = cancelled || skipped || error || archived;
+  const status = error ? error+'需处理' : cancelled ? '已取消' : receipt?.resultConfirmedAt ? '结果已回写'
+    : receipt?.completedAt ? '任务已完成，待核对回写' : receipt ? '已领单'+(receipt.taskStatus?' · '+receipt.taskStatus:'')
+    : skipped ? '任务非待领' : archived ? '原通知记录不可用'
+    : !job ? controller.status==='completed' ? '核对提交中' : '主控撰写中'
+    : job.status==='completed' && !run.verifiedNotice ? '送达未核实'
+    : run.verifiedNotice ? '等待领单回执' : run.enterAttemptedAt ? '等待网页确认'
+    : run.draftVerifiedAt ? '等待发送' : job.status==='pending' ? '通知已排队' : '准备草稿';
+  const details = el('details','task-requirements claim-progress');
+  details.open = open;
+  details.append(el('summary',error?'claim-error':'','派单进度 · '+status));
+  // Archived queues can contain hundreds of tasks. Only build visible steps.
+  if (open) appendStages();
+  else details.addEventListener('toggle',appendStages,{once:true});
+  return details;
+  function appendStages() {
+    const taskPath = assignment?.task || controller?.claimController?.task;
+    if (taskPath) details.append(el('p','',taskPath));
+    const stages = el('ol');
+    function step(label, done, at, confirmed, pending='等待中') {
+      const blocked = label===error;
+      const row = el('li',blocked?'claim-error':done?'claim-done':'');
+      const state = blocked ? '需要处理' : done ? confirmed : pending==='等待中' && inactive ? '跳过' : pending;
+      row.append(el('span','',label),el('span','',state));
+      const stamp = blocked ? problem.updatedAt : at;
+      if (stamp && Number.isFinite(Date.parse(stamp))) {
+        const time = el('time','',claimTime.format(new Date(stamp)));
+        time.dateTime=stamp; row.append(time);
+      }
+      if (blocked) row.append(el('span','claim-reason',transferError || problem.message || '请检查任务详情'));
+      stages.append(row);
+    }
+    const unverified = '未核实';
+    const attempted = run.enterAttemptedAt || run.verifiedNotice || receipt;
+    step('主控撰写',controller?.completedAt,controller?.completedAt,'本地已完成',controller?'等待中':'跳过 · 无关联记录');
+    step('提交核对与转发',assignment?.checkedAt,assignment?.checkedAt,'提交已核对',job || receipt ? unverified : '等待中');
+    step('接收派单',job,job?.createdAt,'已入队',archived ? unverified : '等待中');
+    step('草稿核对',run.draftVerifiedAt,run.draftVerifiedAt,'已核对',job && attempted ? unverified : '等待中');
+    step('回车发送',run.enterAttemptedAt,run.enterAttemptedAt,'已按回车',job && (run.verifiedNotice || receipt) ? unverified : '等待中');
+    step('会话消息',run.messageSeenAt,run.messageSeenAt,'已出现',job && (run.verifiedNotice || receipt || error==='网页确认') ? unverified : '等待中');
+    step('网页确认',run.verifiedNotice,run.verifiedNotice && job.submittedAt,'已送达',job && receipt ? unverified : '等待中');
+    if (error==='收集回复') step('收集回复');
+    step('GitHub 回执',receipt,receipt?.checkedAt,'已领单',attempted && !cancelled ? '待回执' : '等待中');
+    step('子 Muse 执行',receipt?.completedAt,receipt?.completedAt,'已完成',receipt?.taskStatus || '等待中');
+    step('结果回写',receipt?.resultConfirmedAt,receipt?.resultConfirmedAt,'已回写',receipt?.completedAt ? unverified : '等待中');
+    details.append(stages);
+  }
+}
 function renderTasks() {
   const team = teamTab === 'accounts';
   $('#tasks-tab').setAttribute('aria-selected', String(!team)); $('#team-tab').setAttribute('aria-selected', String(team));
@@ -272,6 +386,8 @@ function renderTasks() {
   $('#batch-tasks').disabled = !model.accounts.length;
   if (team) { renderTeam(); return; }
   const filter = $('#task-filter'); filter.replaceChildren(); for (const item of [{ id: '', name: '全部账号' }, ...model.accounts]) { const option = el('option', '', item.name); option.value = item.id; filter.append(option); } filter.value = taskFilter;
+  const expanded = new Set(Array.from(document.querySelectorAll('#task-list .claim-progress[open]'),panel=>panel.closest('.task-row').dataset.id));
+  const pairs = claimPairs(model.tasks || []);
   $('#task-list').replaceChildren();
   const filtered = (model.tasks || []).filter(t => !taskFilter || t.accountId === taskFilter);
   if (!filtered.length) $('#task-list').append(el('div', 'task-empty', '还没有任务。安排一条任务，或批量分配不同任务。'));
@@ -287,13 +403,19 @@ function renderTasks() {
     if (t.source === 'studio') badges.append(el('span', 'task-badge src-studio', '视频创作台'));
     else if (t.source === 'deepseek') badges.append(el('span', 'task-badge src-deepseek', 'DeepSeek'));
     if (badges.childNodes.length) titleEl.append(badges);
-    const stateLabel = (t.kind === 'video' || t.kind === 'image') && t.status === 'waiting_response' && t.progress
+    const checkingNotice = t.source==='github-claim-notice' && !t.execution?.verifiedNotice &&
+      ['sending','verifying_notice'].includes(t.execution?.stage);
+    const stateLabel = hasClaimReceipt(t) ? 'GitHub 已领单'
+      : checkingNotice && t.status==='waiting_response' ? '正在核对送达'
+      : checkingNotice && t.errorCode==='SUBMISSION_UNCONFIRMED' && t.status==='needs_attention' ? '未确认送达'
+      : (t.kind === 'video' || t.kind === 'image') && t.status === 'waiting_response' && t.progress
       ? `${taskNames[t.status]} ${t.progress}%`
       : (taskNames[t.status] || t.status);
     heading.append(titleEl, el('span', 'task-state state-' + t.status, stateLabel));
     const account = model.accounts.find(a => a.id === t.accountId);
     const blocked = t.status === 'pending' && new Date(t.scheduledAt).getTime() <= Date.now() && model.tasks.some(o=>o.accountId===t.accountId && ['running','waiting_response','ready','submitted','needs_attention'].includes(o.status));
     row.append(heading, el('p', 'task-meta', `${account?.name || '账号已删除'} · ${account?.profile?.role || '未设定职责'} · ${date(t.scheduledAt)} · ${t.mode === 'execute' ? '自动执行并收集结果' : t.mode === 'submit' ? '自动提交' : '准备提示词'}`), el('p', 'task-prompt', t.prompt), el('p', 'task-message', blocked ? '等待该账号现有草稿或任务确认后执行' : t.message));
+    if (['github-claim-controller','github-claim-notice'].includes(t.source)) row.append(claimProgress(t,pairs.get(t.id),expanded.has(t.id)));
     if (t.assignmentReason) row.append(el('p', 'assignment-reason', '分配理由：' + t.assignmentReason));
     if (t.instructions) { const requirements = el('details', 'task-requirements'); requirements.append(el('summary', '', '本次附加的工作要求'), el('p', 'task-prompt', t.instructions)); row.append(requirements); }
     if (t.result) row.append(el('p', 'task-result', '任务结果：' + t.result));
@@ -309,7 +431,7 @@ function renderTasks() {
     if (account) { const open = el('button', 'secondary', '打开账号'); open.onclick = () => perform(async () => { taskPanel = false; await syncOverlay(); model = await call('select', t.accountId); render(); }); actions.append(open); }
     if (account && t.mode === 'execute' && ['waiting_response', 'needs_attention', 'failed'].includes(t.status)) { const workerBtn = el('button', 'secondary', '打开执行窗口'); workerBtn.onclick = () => perform(async () => { await call('open-worker', t.accountId); }); actions.append(workerBtn); }
     if (account && t.execution?.conversationURL && (t.source!=='github-claim-notice'||t.execution?.verifiedNotice?.url===t.execution.conversationURL)) { const chatBtn = el('button', 'secondary', '查看原对话'); chatBtn.onclick = () => perform(async () => { taskPanel = false; await syncOverlay(); model = await call('open-task-chat', t.id); render(); }); actions.append(chatBtn); }
-    if (['needs_attention', 'failed', 'ready'].includes(t.status)) { const retry = el('button', 'secondary', '重试'); retry.onclick = () => perform(async () => { model = await call('task-action', { id: t.id, action: 'retry' }); render(); }); actions.append(retry); }
+    if (['needs_attention', 'failed', 'ready'].includes(t.status)) { const retry = el('button', 'secondary', checkingNotice?'重新核对（不重发）':'重试'); retry.onclick = () => perform(async () => { model = await call('task-action', { id: t.id, action: 'retry' }); render(); }); actions.append(retry); }
     if (['ready', 'submitted', 'needs_attention'].includes(t.status)) { const complete = el('button', 'secondary', '确认完成'); complete.onclick = () => perform(async () => { model = await call('task-action', { id: t.id, action: 'complete' }); render(); }); actions.append(complete); }
     if (['pending', 'running', 'waiting_response', 'needs_attention', 'ready', 'failed'].includes(t.status)) { const cancel = el('button', 'text-button', ['running', 'waiting_response'].includes(t.status) ? '停止' : '取消'); cancel.onclick = () => perform(async () => { model = await call('task-action', { id: t.id, action: 'cancel' }); render(); }); actions.append(cancel); }
     row.append(actions); $('#task-list').append(row);
@@ -327,6 +449,8 @@ function renderTeam() {
       const left = Math.max(0, 100 - a.quota.weekly_used_pct);
       identity.append(el('span', 'quota-pill', `周额度剩余 ${left}%${a.quota.weekly_reset ? ' · 重置 ' + a.quota.weekly_reset : ''}`));
     }
+    const balance = fixedBalance(a.quota);
+    if (balance) identity.append(el('span', 'fixed-balance', ['固定额度 ' + balance, fixedExpiry(a.quota)].filter(Boolean).join(' · ')));
     if (a.healthStatus === 'restricted') {
       identity.append(el('span', 'status-pill restricted', '受限 / 异常已跳过'));
     } else if (a.cooldown?.cooling) {
@@ -339,7 +463,14 @@ function renderTeam() {
     const work = el('div', 'team-work'); work.append(el('strong', '', `${a.workload?.open || 0} 条待办`), el('p', '', current.length ? current.slice(0,2).map(t=>`${taskNames[t.status]}：${t.title}`).join('\n') : '暂无已分配任务'));
     const actions = el('div', 'team-actions');
     const edit = el('button', 'secondary', '编辑职责'); edit.setAttribute('aria-label', `编辑职责 ${a.name}`); edit.onclick=()=>openAccount(a);
-    const quotaBtn = el('button', 'secondary', '刷新额度'); quotaBtn.onclick = () => perform(async () => { const res = await call('check-quota', { accountId: a.id, force: true }); model = res.state; render(); toast(`${a.name} 周额度剩余 ${Math.max(0, 100 - (res.quota?.weekly_used_pct ?? 0))}%`); });
+    const quotaBtn = el('button', 'secondary', '刷新额度');
+    quotaBtn.onclick = () => perform(async () => {
+      const res = await call('check-quota', { accountId: a.id, force: true });
+      model = res.state;
+      render();
+      const q = res.quota;
+      toast(a.name + (Number.isFinite(q?.weekly_used_pct) ? ' 周额度剩余 ' + Math.max(0, 100 - q.weekly_used_pct) + '%' : ' 周额度未获取') + (fixedBalance(q) ? ' · 固定 ' + fixedBalance(q) : ''));
+    });
     actions.append(edit, quotaBtn);
     if (a.healthStatus === 'restricted' || a.cooldown?.cooling || a.healthStatus === 'auth_expired') {
       const resetBtn = el('button', 'secondary', '解除冷却');
@@ -387,23 +518,49 @@ async function openClaim() {
   const mode = selectField('操作','claim-mode',[{value:'start',name:'从主控撰写任务并通知负责人'},{value:'send',name:'通知已写入 GitHub 的任务'},{value:'status',name:'查询该任务领单状态'}],'start');
   const brief = field('任务简述',{id:'claim-brief',textarea:true,maxLength:6500});
   const ref = field('提交 SHA',{id:'claim-ref',maxLength:40});
-  const output = el('p','dialog-info','通知已发不等于已领；以 GitHub 任务卡上的回执为准。');
+  const output = el('p','dialog-info','领单状态以 GitHub 任务卡上的回执为准。');
   output.setAttribute('aria-live','polite');
   const gw=opts.gitWatch || {};
   const gitText={disabled:'私有 Git 派单仓未启用',idle:'私有 Git 派单仓正在初始化',ready:gw.repository+'：已就绪，待重试 '+gw.pending+' 项',error:'私有 Git 派单仓暂停：'+gw.error}[gw.state];
-  const gitStatus = el('p','dialog-info',gitText || '');
   const iw=opts.issueWatch || {};
   const issueText={paused:'旧 Issue 自动派单已暂停',disabled:'Issue 自动派单未启用',idle:'Issue 自动派单正在初始化',baseline:'Issue #'+iw.issue+' 基线已建立，请现在发送新评论',watching:'Issue #'+iw.issue+' 正在监听，待重试 '+iw.pending+' 项',error:'Issue 监听失败：'+iw.error}[iw.state];
-  const issueStatus = el('p','dialog-info',issueText || '');
-  const recent = el('div','');
-  for(const e of gw.recent || iw.recent || []) recent.append(el('p','dialog-info',e.task+' → '+e.member+'：'+({pending:'待重试',queued:'通知已排队','confirming-delivery':'已尝试按回车，待网页确认','sent-awaiting-claim':'网页已确认通知，待领单','replied-awaiting-claim':'已回复，待 GitHub 领单回执',claimed:'已领单',blocked:'无法通知',rejected:'身份已撤销','not-pending':'任务非待领','submission-uncertain':'投递结果不明'}[e.state] || e.state)+(e.error?'（'+e.error+'）':'')));
+  const labels={
+    pending:'待重试',queued:'通知已排队',claimed:'已领单',blocked:'无法通知',rejected:'身份已撤销',
+    'confirming-delivery':'正在核对送达','sent-awaiting-claim':'网页已确认通知，待领单',
+    'replied-awaiting-claim':'已回复，待 GitHub 领单回执','not-pending':'任务非待领',
+    'submission-uncertain':'未确认送达','delivery-blocked':'发送受阻','not-queued':'未发送',
+    'already-queued-or-uncertain':'已存在投递记录','manager-record-unavailable':'找不到原通知记录'
+  };
+  const records=el('details','task-requirements');
+  const summary=el('summary','','连接与派单记录');
+  records.append(summary,el('p','dialog-info','任务仓库：'+opts.repository));
+  for(const line of [gitText,issueText])if(line)records.append(el('p','dialog-info',line));
+  const tests=el('details','task-requirements');
+  const alerts=[];
+  if(gw.state==='error')alerts.push('派单仓连接异常');
+  if(iw.state==='error')alerts.push('Issue 监听异常');
+  for(const e of gw.recent || iw.recent || []){
+    const status=labels[e.state] || '状态待核对';
+    const row=el('p','dialog-info',e.task+' → '+e.member+'：'+status+(e.error?'（'+e.error+'）':''));
+    if(/^tasks\/muse-dispatch-smoke-(?:\d+-)?\d{8}(?:-\d{4})?\.md$/.test(e.task)){
+      tests.append(row);
+    }else{
+      records.append(row);
+      if(e.error || ['blocked','rejected','submission-uncertain','delivery-blocked','manager-record-unavailable','not-queued'].includes(e.state))alerts.push(e.member+'：'+status);
+    }
+  }
+  if(tests.childElementCount){
+    tests.prepend(el('summary','','测试记录（'+tests.childElementCount+'）'));
+    records.append(tests);
+  }
+  if(alerts.length)summary.append(el('span','form-error',' · '+(alerts.length===1?alerts[0]:alerts.length+' 项需处理')));
 
   const toggle = () => {
     const isStart = $('#claim-mode').value==='start';
     brief.hidden = !isStart; ref.hidden = isStart;
     $('#confirm').textContent = isStart?'启动主控':$('#claim-mode').value==='send'?'发送领单通知':'查询';
   };
-  await showDialog('GitHub 派单',[el('p','dialog-info',opts.repository+' · 主控与负责人按每项任务选择'),gitStatus,issueStatus,recent,config,tokenSettings,mode,
+  await showDialog('GitHub 派单',[config,tokenSettings,records,mode,
     selectField('本次主控','claim-controller',roles,''), selectField('本次负责人','claim-member',roles,''),
     field('任务路径',{id:'claim-task',placeholder:'tasks/任务卡.md',maxLength:170}),brief,ref,output],async()=>{
       const data = {task:$('#claim-task').value.trim(), controller:$('#claim-controller').value, member:$('#claim-member').value};
@@ -469,7 +626,7 @@ for (const id of ['back', 'forward', 'reload', 'home']) $('#' + id).onclick = ()
 $('#retry').onclick = () => perform(() => call('navigate', 'reload'));
 $('#save').onclick = () => perform(async () => { model = await call('save'); render(); toast('当前账号登录数据已保存'); });
 for (const [id, delta] of [['zoom-out', -.1], ['zoom-in', .1], ['zoom-reset', 0]]) $('#' + id).onclick = () => perform(() => call('zoom', delta));
-window.muse.onState(data => { if (data.activeId !== model.activeId) page = {}; model = data; render(); });
+window.muse.onState(data => { if (data.activeId !== model.activeId) page = {}; model = data; render(); teamBoardUI.accountsChanged(); });
 window.muse.onPage(data => { if (data.id === model.activeId) { page = data; render(); } });
 window.muse.onNotice(message => toast(message, true));
 call('state').then(data => { model = data; render(); }).catch(err => toast('无法读取账号列表：' + err.message, true));

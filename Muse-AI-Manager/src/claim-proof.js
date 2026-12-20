@@ -18,16 +18,23 @@ function explicitFailure(task,snapshot,home){
 function provisional(task,snapshot,home){
  const e=task.execution||{},expected=normalized(e.sentPrompt);
  const url=address(snapshot?.url,home);
- if(!isNotice(task)||!expected||!url||url===address(home,home)||snapshot.blocker||!Array.isArray(e.baselineIds)||e.baselineHadExactNotice!==false)return null;
+ if(!isNotice(task)||!expected||!url||snapshot.blocker||!Array.isArray(e.baselineIds)||e.baselineHadExactNotice!==false)return null;
+ // Muse can keep the main chat at /. Require the real chat log plus a
+ // pre-existing message in both snapshots, never a generic landing page.
+ const main=url===address(home,home);
+ if(main&&!snapshot.museChat)return null;
  const matches=(snapshot.messages||[]).filter(m=>m.role==='user'&&normalized(m.text)===expected);
  if(matches.length!==1)return null;
  const row=matches[0];
  if(!row.id||row.id.startsWith('row-')||e.baselineIds.includes(row.id))return null;
- return {messageId:row.id,url,delivery:row.delivery||null};
+ const anchor=main&&snapshot.messages.slice(0,snapshot.messages.indexOf(row)).reverse().find(m=>
+   m.id&&!m.id.startsWith('row-')&&['user','assistant'].includes(m.role)&&e.baselineIds.includes(m.id));
+ if(main&&!anchor)return null;
+ return {messageId:row.id,url,delivery:row.delivery||null,...(anchor?{anchorId:anchor.id}:{})};
 }
 function independentlyReloaded(task,snapshot,home,candidate){
  const evidence=provisional(task,snapshot,home);
- if(!evidence||!candidate||evidence.messageId!==candidate.messageId||evidence.url!==candidate.url||evidence.delivery==='unconfirmed'||candidate.delivery==='unconfirmed')return null;
+ if(!evidence||!candidate||evidence.messageId!==candidate.messageId||evidence.url!==candidate.url||evidence.anchorId!==candidate.anchorId||evidence.delivery==='unconfirmed'||candidate.delivery==='unconfirmed')return null;
  const messages=snapshot.messages||[], at=messages.findIndex(m=>m.id===evidence.messageId&&m.role==='user');
  const following=[];
  for(let i=at+1;i<messages.length;i++){
@@ -45,6 +52,7 @@ function verified(task){
 function noticeDeliveryState(task){
  if(!task)return 'manager-record-unavailable';
  if(task.source&&task.source!==SOURCE)return 'manager-record-unavailable';
+ if(task.claimReceipt?.state==='claimed'&&task.claimReceipt.noticeId===task.title)return 'claimed';
  if(verified(task))return task.status==='completed'?'replied-awaiting-claim':'sent-awaiting-claim';
  if(task.execution?.stage==='sending'||task.execution?.stage==='verifying_notice'||task.execution?.stage==='legacy_unverified'||task.submittedAt||task.status==='completed')
    return ['failed','cancelled','needs_attention','completed'].includes(task.status)?'submission-uncertain':'confirming-delivery';

@@ -27,7 +27,15 @@ function inspectComposer({origin,composerSelector,prompt,phase,runId}) {
     let top=false;try{top=el.matches(':modal');}catch{}
     return top||Boolean(document.activeElement&&el.contains(document.activeElement))||visible(el);
   }))return result('VISIBLE_DIALOG');
-  const lockMarkers=[...document.querySelectorAll('[data-hatch-composer-lock-status="true"]')].filter(el=>visible(el)||Boolean(document.activeElement&&el.contains(document.activeElement)));
+  const visibleOrActive=el=>visible(el)||Boolean(document.activeElement&&el.contains(document.activeElement));
+  if(any('[data-hatch-composer-approval-stack="true"]',visibleOrActive))return result('EXPLICIT_APPROVAL');
+  // Muse always mounts a 1px live region. Its data attribute identifies the
+  // announcer, not its state. Only exempt the exact empty, inactive markup.
+  const idleRegion=el=>el.matches('div.sr-only[role="status"][aria-live="polite"]')&&
+    !el.contains(document.activeElement)&&!el.childElementCount&&!el.textContent.trim()&&
+    el.getAttributeNames().every(name=>['class','role','aria-live','data-hatch-composer-lock-status'].includes(name));
+  const lockMarkers=[...document.querySelectorAll('[data-hatch-composer-lock-status="true"]')]
+    .filter(el=>visibleOrActive(el)&&!idleRegion(el));
   const marker=lockMarkers.length>0;
   const markerText=lockMarkers.some(el=>[el.innerText,el.textContent,el.getAttribute('aria-label'),el.getAttribute('title')].some(v=>typeof v==='string'&&Boolean(v.trim())));
   // Never prepare a draft through an explicit approval or security marker.
@@ -52,8 +60,21 @@ function inspectComposer({origin,composerSelector,prompt,phase,runId}) {
   const expected=phase==='diagnose'?null:norm(prompt);
   const exact=phase!=='diagnose'&&original===expected;
   const empty=original.length===0;
-  if(phase!=='diagnose'&&!exact&&(phase==='send'||!empty))return result('DRAFT_CHANGED',{matches:all.length});
+  if(phase!=='diagnose'&&!exact&&!empty)return result('DRAFT_CHANGED',{matches:all.length});
   if(locked(editor))return result('COMPOSER_LOCKED',{matches:all.length});
+  // The server-rendered textarea can accept text before Muse has attached
+  // its handlers. The input attribute itself persists after hydration.
+  const root=editor.closest('[data-hatch-composer-root]');
+  if(root){
+    const history=document.querySelector('[role="log"][data-hatch-chat-column]');
+    if(root.querySelector('hatch-composer-prehydration-focus')||
+       root.getAttribute('data-hatch-composer-chrome-deferred')==='true'||
+       root.getAttribute('aria-busy')==='true'||history?.getAttribute('data-initial-history-motion')==='pending'||
+       history?.getAttribute('aria-busy')==='true')return result('CHAT_LOADING');
+    // An exact textarea value alone does not mean the controlled component
+    // has consumed the input. The empty-state overlay goes away when it has.
+    if(phase==='send'&&root.querySelector('[data-testid="hatch-composer-placeholder-overlay"]'))return result('DRAFT_SYNC');
+  }
   const hitTest=()=>{
     const box=editor.getBoundingClientRect(),x=Math.round((Math.max(0,box.left)+Math.min(innerWidth-1,box.right))/2),
       y=Math.round((Math.max(0,box.top)+Math.min(innerHeight-1,box.bottom))/2);
@@ -61,6 +82,7 @@ function inspectComposer({origin,composerSelector,prompt,phase,runId}) {
     return hit===editor||Boolean(hit&&editor.contains(hit));
   };
   if(!hitTest())return result('COVERED',{matches:all.length});
+  if(phase==='send'&&empty)return result('DRAFT_SYNC');
   if(phase==='prepare'){
     editor.focus();
     if(!activeFor(editor)&&!(editor.isContentEditable&&editor.contains(document.activeElement)))return result('EDITOR_NOT_FOCUSED',{matches:all.length});
@@ -69,7 +91,7 @@ function inspectComposer({origin,composerSelector,prompt,phase,runId}) {
   // A generic marker is not permission to send. It may coexist with an
   // editable, safe composer; in that case prepare the draft only.
   if(marker&&(phase==='send'||phase==='diagnose'))return result('VISIBLE_COMPOSER_LOCK',{matches:all.length,markerText,writable:true,draftExact:phase==='send'?exact:undefined,focused:activeFor(editor)});
-  return result(null,{matches:all.length,exact,empty,url:location.href});
+  return result(null,{matches:all.length,exact,empty,url:location.href,museComposer:Boolean(root)});
 }
 const reasons=Object.freeze({
   READY:'已识别 Muse 对话输入框',
@@ -85,6 +107,8 @@ const reasons=Object.freeze({
   DRAFT_CHANGED:'草稿与本次通知不一致',
   VISIBLE_COMPOSER_LOCK:'网页仍显示输入框锁定',
   COMPOSER_LOCKED:'输入框禁用、只读或不可操作',
+  CHAT_LOADING:'Muse 会话或输入框还在加载',
+  DRAFT_SYNC:'网页尚未识别本次草稿',
   COVERED:'输入框被遮挡或没有可操作位置',
 });
 function script(args){return '('+inspectComposer.toString()+')('+JSON.stringify(args)+')';}
@@ -122,29 +146,41 @@ async function nativeNoticeEnter(contents,input,options){
     while(true){
       if(deadline!==null&&now()>=deadline)return lastLock||{ok:false,code:'VISIBLE_COMPOSER_LOCK'};
       const p=await observe(phase);
-      if(p.ok||!['VISIBLE_COMPOSER_LOCK','COMPOSER_LOCKED'].includes(p.code))return p;
+      if(p.ok||!['VISIBLE_COMPOSER_LOCK','COMPOSER_LOCKED','CHAT_LOADING','DRAFT_SYNC'].includes(p.code))return p;
       lastLock=p;
-      if(deadline===null){deadline=now()+12000;onWait?.(phase);}
+      if(deadline===null){deadline=now()+12000;onWait?.(phase,p.code);}
       await abortable(sleep(Math.min(300,Math.max(0,deadline-now()))),signal);
     }
   };
   const ready=await wait('prepare');
   if(!ready.ok)return refused(ready.code,ready);
+  if(options.beforeDraft){
+    const reason=await abortable(options.beforeDraft(),signal);
+    if(reason)return {status:'needs_attention',message:reason+'，未按回车发送'};
+  }
   if(ready.empty){
     const prior=await observe('beforeInsert');
     if(!prior.ok)return refused(prior.code,prior);
     if(!prior.empty&&!prior.exact)return refused('DRAFT_CHANGED');
     if(prior.empty)await abortable(contents.insertText(input.prompt),signal);
   }
-  const plan=await wait('send');
+  // Controlled inputs may briefly echo the draft before the app has
+  // consumed it. Require a stable full value and recheck all guards.
+  const first=await wait('send');
+  if(!first.ok)return refused(first.code,first);
+  options.onDraftVerified?.();
+  await abortable(sleep(1200),signal);
+  const plan=await observe('send');
   checkStopped(signal);
   if(!plan.ok)return refused(plan.code,plan);
   if(!live()||plan.url!==original)return refused('FOCUS_OR_ORIGIN');
-  if(deadline!==null&&now()>=deadline)return refused('VISIBLE_COMPOSER_LOCK');
   // Exactly one normal Enter keystroke. No click, key fallback or resend.
   contents.sendInputEvent({type:'keyDown',keyCode:'Enter'});
   contents.sendInputEvent({type:'keyUp',keyCode:'Enter'});
-  await abortable(sleep(250),signal);
+  options.onEnter?.();
+  // Allow the foreground page to handle the key. Hiding still requires
+  // independent confirmation from the conversation or GitHub.
+  await abortable(sleep(2000),signal);
   return {status:'submitted',sentPrompt:input.prompt,message:'已尝试在输入框按一次回车；等待网页确认'};
 }
 module.exports={nativeNoticeEnter,diagnoseComposer,inspectComposer};

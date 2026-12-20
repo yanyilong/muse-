@@ -21,6 +21,17 @@
 .assignment-reason{font-size:12px;color:#b9c7c0;line-height:1.8}
 .task-requirements{font-size:12px;color:var(--muted);margin-top:12px}
 .task-requirements summary{cursor:pointer}
+.claim-progress{max-width:540px;line-height:1.6;overflow-wrap:anywhere}
+.claim-progress summary{color:var(--accent);width:fit-content}
+.claim-progress summary:hover{text-decoration:underline;text-underline-offset:3px}
+.claim-progress p{margin:8px 0}
+.claim-progress ol{list-style:none;margin:8px 0;padding:4px 12px;border-left:2px solid var(--line)}
+.claim-progress li{display:grid;grid-template-columns:minmax(7em,1fr) minmax(7em,1fr) auto;gap:2px 8px;align-items:baseline;padding:4px 0}
+.claim-progress time{font-variant-numeric:tabular-nums}
+.claim-progress .claim-done span:first-child{color:var(--text)}
+.claim-progress .claim-done span:nth-child(2){color:var(--accent)}
+.claim-progress .claim-error{color:var(--error)}
+.claim-reason{grid-column:1/-1}
 .task-result{font-size:13px;color:var(--text);white-space:pre-wrap;line-height:1.8;max-height:220px;overflow-y:auto}
 .settings-details>.secondary{margin-right:10px;margin-top:10px}
 dialog.batch-dialog{width:790px}

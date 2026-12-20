@@ -67,6 +67,18 @@ test('GitHub receipt must match actor, attempt and notice; Manager reply is not 
  e.state.live=header({attempt:2,status:'未领'});
  await assert.rejects(e.go(),/轮次/);
 });
+test('writeback requires current completed assignment plus explicit result evidence',async t=>{
+ const e=await env(t), sent=await e.go(), receipt=sent.noticeId+' 皮匠1';
+ const status=()=>e.go({...event,operation:'status'});
+ e.state.live=header({status:'已完成',receipt})+'\n结果回执：'+receipt;
+ assert.equal((await status()).taskStatus,'已完成');
+ assert.equal((await status()).resultConfirmed,undefined);
+ e.state.live=header({status:'已完成',receipt}).replace('## 正文','结果回执：'+receipt+'\n## 正文');
+ assert.equal((await status()).resultConfirmed,true);
+ e.state.live=header({status:'已领',receipt}).replace('## 正文','结果回执：'+receipt+'\n## 正文');
+ assert.equal((await status()).resultConfirmed,undefined);
+ assert.equal(e.calls.length,1);
+});
 test('repeat and concurrent calls cannot enqueue a second copy', async t=>{
  const e=await env(t);
  const out=await Promise.all([e.go(),e.go()]);

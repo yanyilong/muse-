@@ -20,11 +20,18 @@ async function responseSnapshot(contents, adapter = {}) {
     }
   });
   return contents.executeJavaScript(`(() => {
-    const config = ${config}, log = document.querySelector('[role="log"]');
+    const config = ${config}, chat = document.querySelector('[role="log"][data-hatch-chat-column]'),
+      log = chat || document.querySelector('[role="log"]');
     const visible = e => Boolean(e && e.getClientRects().length);
     const extractText = el => {
       const clone = el.cloneNode(true);
       clone.querySelectorAll('button,[role="toolbar"],script,style').forEach(n => n.remove());
+      if (chat && el.getAttribute('data-message-role') === 'user') {
+        // Exclude just the screen reader's speaker label, never the body.
+        clone.querySelectorAll('.sr-only').forEach(n => {
+          if (/^(?:你|您|You)\\s*[:：]$/i.test(n.textContent.trim())) n.remove();
+        });
+      }
       return (clone.innerText || clone.textContent || '').trim();
     };
     const copyBtnSel = 'button[aria-label="复制回复"],button[aria-label="复制"],button[aria-label="Copy response"],button[aria-label="Copy"],button[aria-label="Copy message"],button[data-testid*="copy"]';
@@ -38,7 +45,12 @@ async function responseSnapshot(contents, adapter = {}) {
       const hasCopy = Boolean(e.querySelector(copyBtnSel));
       const hasNotBusy = Boolean(e.querySelector('[aria-busy="false"]'));
       const posOk = !pos || ['single', 'last'].includes(pos);
-      const finalState = role === 'assistant' && posOk && !streaming && !stopVisible && hasCopy && (hasNotBusy || !e.querySelector('[aria-busy]'));
+      // Muse sometimes puts Copy in a menu. The finished assistant toolbar
+      // still exposes both reaction and reply actions on the same row.
+      const replyActions = chat && role==='assistant' &&
+        e.querySelector('button[aria-label="留下心情"],button[aria-label="React"],button[aria-label="Add reaction"]') &&
+        e.querySelector('button[aria-label="回复"],button[aria-label="Reply"]');
+      const finalState = role === 'assistant' && posOk && !streaming && !stopVisible && Boolean(hasCopy || replyActions) && (hasNotBusy || !e.querySelector('[aria-busy]'));
       let delivery = null, text = extractText(e);
       if (role === 'user') {
         const uncertain = /^(?:未确认送达|未送达|发送失败|发送未确认|Not delivered|Delivery unconfirmed|Failed to send|Message not sent|Sending failed)[.。!！]?$/i;
@@ -101,7 +113,7 @@ async function responseSnapshot(contents, adapter = {}) {
     if (/just a moment|checking your browser/i.test(document.title) || visible(document.querySelector('#challenge-running,iframe[src*="challenges.cloudflare.com"]')) || (challenge && /请稍候|请稍等|稍待片刻/.test(document.title))) {
       blocker = { code: 'VERIFICATION_REQUIRED', message: '网页需要人工安全验证。请点击“打开执行窗口”在真实页面完成验证后再重试。' };
     }
-    return { messages, busy, error, blocker, locked: Boolean(composer?.disabled || composer?.readOnly), lockMessage: lock?.innerText || '', host, url: location.href };
+    return { messages, busy, error, blocker, museChat: Boolean(chat), draftPresent: Boolean(composer?.value?.trim()), locked: Boolean(composer?.disabled || composer?.readOnly), lockMessage: lock?.innerText || '', host, url: location.href };
   })()`);
 }
 function detectRestrictedPage({ title = '', bodyText = '', composerVisible = false } = {}) {
@@ -124,6 +136,13 @@ function wirePrompt(task, options = {}) {
   if (task.kind === 'video' || task.kind === 'image') return task.prompt;
   const base = task.instructions ? `${task.instructions}\n\n任务：\n${task.prompt}` : task.prompt;
   if (task.mode !== 'execute') return base;
+  if (task.source === 'github-claim-controller') {
+    const m = resultMarkers(task.id);
+    const receipt = { task: task.claimController?.task || '上文指定的任务路径', ref: '本次提交的完整40位SHA' };
+    return [base, '', `[本次派单回执 ${m.receipt}]`,
+      '仅在成功推送后按以下三行回复。保留首尾标记，中间只放一个 JSON 对象，将 ref 替换为真实提交 SHA。不要附带正文、代码块或说明。',
+      m.begin, JSON.stringify(receipt), m.end].join('\n');
+  }
   const natural = task.promptMode === 'natural' || (task.promptMode !== 'marked' && options.natural === true);
   if (natural) {
     return `${base}\n\n请直接在当前回复中给出完整结果和正文（若生成代码或文档，请直接附上完整内容并保留关键来源），不要只回复进度提示或让我稍等。`;
@@ -147,8 +166,13 @@ function isProgressOnlyText(text) {
 function collectResult(task, snapshot) {
   const markers = resultMarkers(task.id), baseline = new Set(task.execution?.baselineIds || []);
   const messages = snapshot.messages || [];
-  let userIndex = messages.findIndex(m => m.role === 'user' && m.text.includes(markers.receipt));
-  if (userIndex < 0 && task.prompt) {
+  const notice = task.source === 'github-claim-notice';
+  const proof = task.execution?.verifiedNotice;
+  let userIndex = notice ? messages.findIndex(m => proof?.messageId && proof.url && task.execution.sentPrompt &&
+      m.role === 'user' && m.id === proof.messageId && snapshot.url === proof.url &&
+      normalizeForMatch(m.text) === normalizeForMatch(task.execution.sentPrompt))
+    : messages.findIndex(m => m.role === 'user' && m.text.includes(markers.receipt));
+  if (userIndex < 0 && task.prompt && !notice) {
     const sentPromptNorm = normalizeForMatch(task.execution?.sentPrompt || '');
     const corePromptNorm = normalizeForMatch(task.prompt);
     const probe = corePromptNorm.slice(0, 120);
@@ -168,7 +192,7 @@ function collectResult(task, snapshot) {
   // For custom adapters with only an answer selector, changed rows still
   // require the task's unique completion boundary, not an arbitrary new reply.
   const nextUserIndex = userIndex < 0 ? -1 : messages.findIndex((m, i) => i > userIndex && m.role === 'user');
-  const candidates = messages.filter((m, i) => m.role === 'assistant' && (userIndex >= 0 ? i > userIndex && (nextUserIndex < 0 || i < nextUserIndex) : !baseline.has(m.id)));
+  const candidates = messages.filter((m, i) => m.role === 'assistant' && (userIndex >= 0 ? i > userIndex && (nextUserIndex < 0 || i < nextUserIndex) : !notice && !baseline.has(m.id)));
   const text = candidates.map(m => m.text).join('\n\n');
   const start = text.indexOf(markers.begin), end = text.lastIndexOf(markers.end);
   let partial = start >= 0 ? text.slice(start + markers.begin.length, end > start ? end : undefined).trim() : text.trim();

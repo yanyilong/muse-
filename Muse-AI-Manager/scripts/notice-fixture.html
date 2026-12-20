@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8"><style>textarea{width:440px;height:110px}.sr-only{position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}</style>
+<div role="log" data-hatch-chat-column="true" data-initial-history-motion="pending"></div>
+<div data-hatch-composer-root="true" data-hatch-composer-chrome-deferred="true" aria-busy="true">
+<div class="sr-only" role="status" aria-live="polite" data-hatch-composer-lock-status="true"></div>
+<textarea data-hatch-composer-prehydration-input="true"></textarea>
+<hatch-composer-prehydration-focus></hatch-composer-prehydration-focus>
+<span data-testid="hatch-composer-placeholder-overlay">消息</span></div>
+<script>
+const box=document.querySelector('textarea'),log=document.querySelector('[role=log]');
+window.keys=0;window.early=false;
+function row(id,role,text) {
+  const el=document.createElement('div');el.dataset.messageId=id;el.dataset.messageRole=role;
+  el.textContent=text;log.append(el);return el;
+}
+function restore(){
+  if(!localStorage.notice)return;
+  const user=row('m1','user',localStorage.notice);
+  const label=document.createElement('span');label.className='sr-only';label.textContent='你：';user.prepend(label);
+  const answer=row('a1','assistant','已领单并推送。');
+  answer.innerHTML+='<button aria-label="留下心情"></button><button aria-label="回复"></button><button aria-label="更多选项"></button>';
+}
+box.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.isTrusted)window.keys++});
+setTimeout(()=>{
+  window.early=!!box.value||window.keys>0;
+  box.value='';
+  row('old','assistant','旧消息');restore();log.dataset.initialHistoryMotion='complete';
+  box.parentElement.removeAttribute('data-hatch-composer-chrome-deferred');
+  box.parentElement.removeAttribute('aria-busy');
+  document.querySelector('hatch-composer-prehydration-focus').remove();
+  let draft='';
+  box.oninput=()=>setTimeout(()=>{draft=box.value;document.querySelector('[data-testid]')?.remove()},350);
+  box.onkeydown=e=>{
+    if(e.key!=='Enter')return;
+    e.preventDefault();
+    if(!draft||!e.isTrusted)return;
+    setTimeout(()=>{
+      if(document.hidden||box.value!==draft)return;
+      localStorage.notice=draft;box.value='';restore();
+    },window.receiveDelay||0);
+  };
+},850);
+</script>

@@ -4,6 +4,12 @@ const {nativeNoticeEnter,diagnoseComposer}=require('../src/native-notice-enter')
 const {prepareTask}=require('../src/adapters');
 const origin='https://muse.ai',url=origin+'/chat/testing';
 const input={origin,composerSelector:'textarea.known',runId:'r1',prompt:'GitHub 请求：\n保持本文'};
+test('a duplicate discovered after the chat loads never inserts a draft or presses Enter',async()=>{
+ const f=sample();
+ const out=await nativeNoticeEnter(f.contents,input,{...f.options,beforeDraft:async()=>'当前会话已有相同通知'});
+ assert.equal(out.status,'needs_attention');
+ assert.deepEqual(f.timeline,[]);
+});
 function sample(opts={}){
  const c=new AbortController();
  const events=[], inserts=[], selectors=[], timeline=[];
@@ -24,6 +30,7 @@ function sample(opts={}){
      if(s===input.composerSelector)return opts.ambiguous?[editor,duplicate]:opts.missing?[]:[editor];
      if(s.startsWith('#challenge-running'))return ui.safe?[marker]:[];
      if(s.startsWith('dialog['))return ui.modal?[marker]:[];
+     if(s.startsWith('[data-hatch-composer-approval-stack'))return opts.approvalStack?[marker]:[];
      if(s.startsWith('[data-hatch-composer-lock-status'))return ui.lock?[marker]:[];
      throw Error('unexpected selector: '+s);
    }
@@ -49,7 +56,27 @@ test('missing, restyled or duplicate buttons are irrelevant: no selector is look
   assert.equal(out.status,'submitted');assert.equal(out.sentPrompt,input.prompt);
   assert.deepEqual(f.timeline,['draft','keyDown','keyUp']);assert.deepEqual(f.inserts,[input.prompt]);
   assert.deepEqual(f.events,[{type:'keyDown',keyCode:'Enter'},{type:'keyUp',keyCode:'Enter'}]);
-  assert.equal(f.selector.filter(s=>s===input.composerSelector).length,3);
+  assert.equal(f.selector.filter(s=>s===input.composerSelector).length,4);
+ }
+});
+test('delayed insertion settles before Enter and the foreground is retained after Enter',async()=>{
+ const f=sample({ignoreInsert:true});
+ let draft,entered;
+ const result=await nativeNoticeEnter(f.contents,input,{...f.options,
+  sleep:async ms=>{await f.options.sleep(ms);if(f.stats().time>=900)f.ui.draft=input.prompt},
+  onDraftVerified:()=>{draft=f.stats().time},onEnter:()=>{entered=f.stats().time}
+ });
+ assert.equal(result.status,'submitted');
+ assert.ok(draft>=900&&entered-draft>=1200&&f.stats().time-entered>=2000);
+ assert.deepEqual(f.timeline,['draft','keyDown','keyUp']);
+});
+test('draft loss, edits, approval or blur in the final settling interval prevent Enter',async()=>{
+ for(const change of [{draft:''},{draft:'手动修改'},{modal:true},{blur:true}]){
+  const f=sample();
+  const out=await nativeNoticeEnter(f.contents,input,{...f.options,onDraftVerified:()=>Object.assign(f.ui,change)});
+  assert.equal(out.status,'needs_attention');
+  assert.deepEqual(f.events,[]);
+  assert.deepEqual(f.inserts,[input.prompt]);
  }
 });
 test('read-only adapter diagnosis uses only same composer resolver and never focuses or drafts',async()=>{
@@ -79,7 +106,7 @@ test('a generic lock clearing after safe draft permits one Enter, no extra inser
  assert.equal(f.stats().waits,1);assert.deepEqual(f.timeline,['draft','keyDown','keyUp']);
 });
 test('approval, verification, readonly/disabled, or initial modal block both draft insertion and Enter',async()=>{
- for(const opts of [{safe:true},{modal:true},{lock:true,disabled:true},{lock:true,markerText:'等待管理员批准'},{lock:true,markerLabel:'Approval pending'}]){
+ for(const opts of [{safe:true},{modal:true},{approvalStack:true},{lock:true,disabled:true},{lock:true,markerText:'等待管理员批准'},{lock:true,markerLabel:'Approval pending'}]){
   const f=sample(opts);assert.equal((await nativeNoticeEnter(f.contents,input,f.options)).status,'needs_attention');
   assert.deepEqual(f.events,[]);assert.deepEqual(f.inserts,[]);
  }

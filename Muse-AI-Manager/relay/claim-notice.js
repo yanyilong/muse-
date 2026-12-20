@@ -84,7 +84,19 @@ async function run(cfg, spec, io, ledger) {
   const live = taskInfo(current.text);
   if (['controller','member','attempt'].some(k => assignment[k] !== live[k])) throw Error('任务已改派或轮次已变化');
   const result = state => ({ noticeId: id, controller: live.controller, member: live.member, attempt: live.attempt, state });
-  if (live.receipt === id + ' ' + live.member && ['已领','已接单','已接单未开始','排队','进行中','正在干','待审核','待验收','已完成'].includes(live.status)) return result('claimed');
+  if (live.receipt === id + ' ' + live.member && ['已领','已接单','已接单未开始','排队','进行中','正在干','待审核','待验收','已完成'].includes(live.status)) {
+    const receipt={...result('claimed'),taskStatus:live.status};
+    // Completion and result writeback are separate. Never infer either
+    // from the assistant's reply, a template, or a prior round's result.
+    if(live.status==='已完成'){
+      try{
+        const evidence=field(current.text,'结果回执',{optional:true});
+        const commit=field(current.text,'结果提交',{optional:true});
+        if(evidence===live.receipt || (SHA.test(commit)&&commit!==field(before.text,'结果提交',{optional:true})))receipt.resultConfirmed=true;
+      }catch{ /* Ambiguous optional fields cannot establish writeback. */ }
+    }
+    return receipt;
+  }
   if (live.receipt || !PENDING.has(live.status)) return result('not-pending');
   const old = await ledger.get(id);
   if (old?.managerTaskId) {
@@ -121,7 +133,8 @@ async function run(cfg, spec, io, ledger) {
     '只处理这一项。若已领、已改派或无权限，就报告原因，不重复领取、不另找任务。'
   ].join('\n');
   try {
-    const queued = await io.manager('/v1/tasks/batch', { requestId: id, tasks: [{ accountId, platformId: 'muse', title: id, prompt, mode: 'execute', conversationMode: 'new', promptMode: 'natural', source: 'github-claim-notice' }] });
+    const assignmentRecord={task,ref,controller:live.controller,member:live.member,controllerId:spec.expectedControllerId,memberId:accountId,checkedAt:new Date().toISOString()};
+    const queued = await io.manager('/v1/tasks/batch', { requestId: id, tasks: [{ accountId, platformId: 'muse', title: id, prompt, mode: 'execute', conversationMode: 'new', promptMode: 'natural', source: 'github-claim-notice' }] },assignmentRecord);
     const managerTaskId = queued.taskIds?.[0];
     if (!UUID.test(managerTaskId || '') || queued.tasks?.some(t => t.accountId !== accountId)) throw Error('Manager 没有返回对应任务');
     await ledger.finish(id, { ...record, managerTaskId });

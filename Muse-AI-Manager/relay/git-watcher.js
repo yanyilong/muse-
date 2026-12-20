@@ -147,6 +147,28 @@ function createGitWatcher({root,claims,env=process.env,fetcher=fetch,now=Date.no
   if(busy){refreshPending=true;return;}
   setImmediate(()=>void tick());
  }
- return {tick,refresh,status:()=>status};
+ // Reuse the original immutable assignment and the existing two-revision
+ // status check. Never enter the path that queues a new notification.
+ async function receipt(job){
+  // New jobs persist their verified assignment at enqueue, including
+  // single manual dispatches and dispatches created by the controller.
+  if(job.claimAssignment){
+   const a=job.claimAssignment,bind=claims.binding(a);
+   if(a.memberId!==job.accountId||bind.controllerId!==a.controllerId||bind.memberId!==a.memberId)return null;
+   const result=await claims.submit(bind,a.ref,'status');
+   return result.state==='claimed'&&result.noticeId===job.title&&result.taskStatus ? result : null;
+  }
+  const cfg=config(root);
+  if(!cfg.enabled||!fs.existsSync(ledger))return null;
+  const db=JSON.parse(fs.readFileSync(ledger,'utf8'));
+  if(db.repo!==cfg.repository||db.controller!==cfg.controller||db.branch!==cfg.branch)return null;
+  const row=Object.values(db.records).find(r=>r.result?.managerTaskId===job.id&&r.result.noticeId===job.title);
+  if(!row||row.memberId!==job.accountId)return null;
+  const bind=claims.binding(row.input);
+  if(bind.controllerId!==row.controllerId||bind.memberId!==row.memberId)return null;
+  const result=await claims.submit(bind,row.input.ref,'status');
+  return result.state==='claimed'&&result.noticeId===job.title ? result : null;
+ }
+ return {tick,refresh,receipt,status:()=>status};
 }
 module.exports={config,fileCommand,checkedTree,createGitWatcher};

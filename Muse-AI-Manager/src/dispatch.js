@@ -56,7 +56,11 @@ function evaluateAccountQuota(account) {
 
   const hasExtra = typeof q.extra_used_pct === 'number' || Boolean(q.extra_left);
   const extraUsed = typeof q.extra_used_pct === 'number' ? Math.max(0, Math.min(100, q.extra_used_pct)) : null;
-  const extraDepleted = hasExtra && ((extraUsed !== null && extraUsed >= 100) || /(?:用尽|耗尽|depleted|剩余\s*0\b)/i.test(String(q.extra_left || '')));
+  const balance = String(q.extra_left || '');
+  const amount = balance.match(/[\d,]+(?:\.\d+)?/);
+  const extraDepleted = q.extra_expires === 'expired' || /用尽|耗尽|depleted/i.test(balance)
+    || (amount ? Number(amount[0].replace(/,/g, '')) === 0 : extraUsed === 100);
+
 
   if (planDepleted) {
     if (!hasExtra || extraDepleted) {

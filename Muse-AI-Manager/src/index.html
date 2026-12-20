@@ -33,6 +33,7 @@
   <aside class="sidebar" aria-label="账号与指令">
     <div class="brand"><div class="brand-mark" aria-hidden="true"><img src="../assets/icon.png" alt=""></div><div><h1>Muse AI</h1><p>账号管理器</p></div><span class="version">v1.0</span></div>
     <div class="sidebar-actions"><button class="primary wide" id="add-account"><svg class="icon"><use href="#i-plus"/></svg>添加账号</button><button id="import-accounts" class="text-button wide">批量导入账号</button><label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="search" placeholder="搜索名称或备注" aria-label="搜索账号" autocomplete="off"></label></div>
+    <button id="board-button" class="tasks-nav" aria-label="团队看板"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="10" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="3" y="17" width="7" height="4" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/></svg><span>团队看板</span><small>任务 · 额度</small><svg class="icon" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
     <button id="tasks-button" class="tasks-nav"><svg class="icon"><use href="#i-message"/></svg><span>任务与分工</span><span id="task-count">0</span></button>
     <div class="section-heading"><h2>我的账号</h2><span id="account-count">0</span></div>
     <div id="accounts" class="accounts" role="list" aria-label="账号列表"></div>
@@ -45,7 +46,7 @@
       <div class="welcome" id="welcome"><div class="welcome-mark" aria-hidden="true"><img src="../assets/icon.png" alt=""></div><h2>每个账号，<br>都有自己的 Muse。</h2><p>登录后自动保存，切换账号继续使用。<br>Cookie 和网站数据彼此独立。</p><button class="primary" id="first-account"><svg class="icon"><use href="#i-plus"/></svg>添加第一个账号</button><ol class="welcome-steps"><li><span>1</span>创建账号空间</li><li><span>2</span>在网页完成登录</li><li><span>3</span>下次打开继续使用</li></ol><p class="fine-print">网站要求重新验证时，仍需再次登录。</p></div>
       <div class="page-error" id="page-error" hidden><svg class="icon"><use href="#i-globe"/></svg><h2>暂时无法打开网页</h2><p id="error-detail"></p><button class="primary" id="retry">重新加载</button></div>
       <section class="task-panel" id="task-panel" hidden>
-        <header><div><h2>任务与账号分工</h2><p>按职责选择账号，给每个账号分配不同任务。</p></div><div class="panel-actions"><button id="github-claim" class="secondary">GitHub 派单</button><button id="batch-tasks" class="secondary">批量分配</button><button id="new-task" class="primary"><svg class="icon"><use href="#i-plus"/></svg>安排任务</button></div></header>
+        <header><div><h2>任务与账号分工</h2><p>按职责选择账号，给每个账号分配不同任务。</p></div><div class="panel-actions"><button id="board-from-tasks" class="secondary">团队看板</button><button id="github-claim" class="secondary">GitHub 派单</button><button id="batch-tasks" class="secondary">批量分配</button><button id="new-task" class="primary"><svg class="icon"><use href="#i-plus"/></svg>安排任务</button></div></header>
         <nav class="panel-tabs" role="tablist" aria-label="任务管理视图"><button id="tasks-tab" role="tab" aria-selected="true" aria-controls="task-list">任务队列</button><button id="team-tab" role="tab" aria-selected="false" aria-controls="team-list" tabindex="-1">账号分工</button></nav>
         <div class="task-tools"><div><span id="api-status"></span><button id="ai-settings" class="text-button">AI 接入设置</button></div><button id="sync-sessions" class="text-button" hidden>一键校准登录态</button><button id="apply-roles" class="text-button" hidden>给未分工账号设置推荐职责</button><button id="archive-tasks" class="text-button">清理已完成记录</button></div>
         <label class="task-filter" id="task-filter-label">查看账号<select id="task-filter" aria-label="按账号筛选任务"></select></label>
@@ -58,6 +59,8 @@
 </div>
 <dialog id="dialog"><div class="dialog-heading"><h2 id="dialog-title"></h2><button class="icon-button" id="dialog-close" aria-label="关闭对话框"><svg class="icon"><use href="#i-close"/></svg></button></div><div id="dialog-body"></div><p id="dialog-error" class="form-error" role="alert" hidden></p><div class="dialog-actions"><button class="secondary" id="cancel">取消</button><button class="primary" id="confirm">保存</button></div></dialog>
 <div class="toast" id="toast" role="status" hidden></div>
+<section id="team-board" hidden aria-label="团队任务看板"></section>
+<script src="team-board.js"></script>
 <script src="renderer.js"></script>
 </body>
 </html>

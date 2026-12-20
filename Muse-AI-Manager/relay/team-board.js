@@ -1,0 +1,331 @@
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
+const { atomicWrite } = require('../src/store');
+const { networkFailure, httpFailure } = require('./github-transport');
+
+const BASE = 'https://api.github.com/repos/yanyilong/zhuge-team-tasks';
+const SHA = /^[0-9a-f]{40}$/;
+const FILE = /^[^/\\\u0000-\u001f]{1,240}\.md$/i;
+const MAX_BYTES = 512 * 1024;
+const STATUS_VERSION = 3;
+const RESTRICTED_FILE = /(?:github_pat_|gh[pousr]_|sk-[a-z0-9_-]{16,}|[a-z0-9]{40,})/i;
+const STATES = new Map(
+  Object.entries({
+    未领: '待领取',
+    待领取: '待领取',
+    待领单: '待领取',
+    未接单: '待领取',
+    退回待重领: '待领取',
+    已领: '已领取',
+    已领取: '已领取',
+    已接单: '已领取',
+    已接单未开始: '已领取',
+    进行中: '进行中',
+    正在干: '进行中',
+    返修中: '进行中',
+    执行中: '进行中',
+    排队: '等待中',
+    阻塞: '等待中',
+    等待: '等待中',
+    等待中: '等待中',
+    已暂停: '已暂停',
+    已替代: '已替代',
+    待审核: '待审核',
+    待验收: '待审核',
+    退回: '退回',
+    已退回: '退回',
+    打回: '退回',
+    已完成: '已完成',
+    已撤销: '已取消',
+    已取消: '已取消',
+    常驻: '常驻',
+  }),
+);
+const CATEGORIES = ['公众号', '漫剧', '小游戏', '团队', '副业', '共享支援'];
+const SENSITIVE =
+  /(?:token|authorization|bearer|password|secret|api[_ -]?key|cookie|账号密码|验证码|口令|令牌|密钥|密码|gh[pousr]_|[a-z0-9_-]{32,}|https?:\/\/|@[\w.-]+\.)/i;
+function excerpt(value, limit) {
+  const text = value
+    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (SENSITIVE.test(text)) return '';
+  return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
+}
+function category(file, field, mergedInto) {
+  if (CATEGORIES.includes(field)) return field;
+  const segment = file.slice(11).split('-')[0];
+  if (CATEGORIES.includes(segment)) return segment;
+  if (/来时帝路|剧本|H3|交叉审稿|节气|漫剧|帝舜|颛顼|帝喾|生视频/.test(file + ' ' + mergedInto)) return '漫剧';
+  if (/公众号|[AB]号|重置|话题标签|只读|个人号/.test(file)) return '公众号';
+  if (/调研|服务器/.test(file)) return '共享支援';
+  return '其他';
+}
+// Historical inspections appended an acceptance annotation alongside the
+// original list item. Other qualifiers (e.g. first round) remain significant.
+function statusKey(value) {
+  const key = value.replace(/[。。，,]$/, '').trim();
+  const done = key.match(/^已完成\s*[（(]([^()（）]+)[）)]$/);
+  if (done) {
+    // An explicitly superseded card was closed without a separate delivery.
+    if (/(?:^|[，,；;])\s*本卡被新卡替代[：:]\s*tasks\/[^/\\]+\.md$/.test(done[1])) return '已替代';
+    const note = done[1].trim()
+      .replace(/^\d{4}-\d\d-\d\d(?:\s+\d\d:\d\d)?\s*/, '')
+      .replace(/^(?:诸葛)?巡检补状态行[：:]\s*/, '')
+      .replace(/[，,]\s*原缺状态行$/, '');
+    if (/^(?:记录区|诸葛)?(?:已验收(?:通过)?|验收通过)$/.test(note)) return '已完成';
+  }
+  if (/^已?暂停(?:\s*[（(][^()（）]+[）)])?$/.test(key)) return '已暂停';
+  return key;
+}
+// Read the task header, never synthesized instructions or quoted statuses
+// in the record section. An explicit reassignment wins over the filename.
+function parseCard(file, markdown) {
+  if (!FILE.test(file) || RESTRICTED_FILE.test(file)) throw Error('任务文件名无效');
+  const lines = markdown.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const first = lines.findIndex((line) => line.trim());
+  const titleLine = (lines[first] || '').trim().replace(/^#\s+/, '');
+  const fields = new Map();
+  for (const line of lines.slice(Math.max(first, 0), first + 24)) {
+    if (/^\s*(?:#{2,6}\s|~~~|\x60{3})/.test(line)) break;
+    const m = line
+      .replace(/\*\*/g, '')
+      .match(
+        /^\s*(?:[-*]\s*)?(状态|负责人|业务线|并入任务|暂停原因|等待原因|阻塞原因|等待对象|更新时间|下一步)\s*[：:]\s*(.*)$/,
+      );
+    if (!m) continue;
+    const [, label, text] = m;
+    const value = text.trim();
+    if (label === '状态' && fields.has(label) && statusKey(fields.get(label)) === statusKey(value)) continue;
+    fields.set(label, fields.has(label) ? '多处标注' : value);
+  }
+  const pool = /常驻任务池/.test(file) || /^常驻任务池/.test(titleLine);
+  const test = /^muse-dispatch-smoke(?:-\d+)*\.md$/i.test(file);
+  const status = fields.get('状态') || (pool && titleLine.match(/状态[：:]\s*(\S+)/)?.[1]) || '未标注';
+  const raw = excerpt(status, 80) || '未标注';
+  const key = statusKey(status);
+  let state = STATES.get(key) || '待核对';
+  if (/^已完成[（(](?:第一轮|首轮)[）)]$/.test(key)) state = '首轮完成';
+  if (pool && ['进行中', '未标注', '常驻'].includes(key)) state = '常驻';
+  const member =
+    (fields.has('负责人')
+      ? fields.get('负责人').match(/^(皮匠[123]|诸葛)(?=$|[\s（(，,；;。])/)
+      : file.match(/(?:^|-)(皮匠[123]|诸葛)(?:-|\.md$)/))?.[1] || '未分配';
+  const cat = test ? '联调' : category(file, fields.get('业务线'), fields.get('并入任务') || '');
+  const stem = file.slice(0, -3).replace(/^\d{4}-\d{2}-\d{2}-(?:[^-]+-)?(?:皮匠[123]|诸葛)-/, '');
+  const title = test
+    ? '派单联调 · ' + stem.replace(/^muse-dispatch-smoke-?/i, '')
+    : excerpt(stem === file.slice(0, -3) ? titleLine.replace(/^(?:紧急)?任务令[：:]\s*/, '') || stem : stem, 80) ||
+      '任务卡';
+  const date =
+    file
+      .match(/(20\d\d)-?(\d\d)-?(\d\d)/)
+      ?.slice(1)
+      .join('-') || '';
+  const log = lines.findIndex((l) => /^##+\s*(?:记录区|执行记录|进度记录|工作记录|任务记录)/.test(l));
+  let latest = '';
+  if (!test && log >= 0) {
+    for (const line of lines.slice(log + 1)) {
+      if (/^##\s/.test(line)) break;
+      if (/^\s*(?:[-*]\s*)?(?:\d{4}-\d\d-\d\d|\[(?:诸葛|皮匠[123]))/.test(line)) latest = line;
+    }
+  }
+  const stamp = (fields.get('更新时间') || latest).match(/\d{4}-\d\d-\d\d(?:\s+\d\d:\d\d)?/)?.[0] || '';
+  const record = latest.replace(/^\s*[-*]?\s*(?:\d{4}-\d\d-\d\d(?:\s+\d\d:\d\d)?\s*)?(?:\[[^\]]+\]\s*)?/, '');
+  const pending = record
+    .split(/。/)
+    .reverse()
+    .find((s) => /等待|待[^，。]{1,40}(?:后|确认|回流|补充)|未决[：:]|阻塞[：:]/.test(s));
+  const why = fields.get('等待原因') || fields.get('阻塞原因') || fields.get('等待对象') || pending || '';
+  const wait = !test && ['进行中', '待审核', '等待中', '退回', '已领取'].includes(state) ? excerpt(why, 90) : '';
+  let note = '';
+  if (!test) {
+    if (state === '已暂停') {
+      const reason = status.match(/[（(](.+)[）)]/)?.[1];
+      note = excerpt(fields.get('暂停原因') || reason || fields.get('等待原因') || '', 90);
+    } else if (state === '已替代') {
+      note = '原卡已关闭，后续工作转入新任务。';
+    } else if (state === '待核对') {
+      note = raw === '多处标注' ? '任务头有多条不同的状态，请核对原卡。' : '任务头的状态缺失或无法识别，请查看原卡。';
+    } else note = wait || excerpt(fields.get('下一步') || record, 110);
+  }
+  const id = createHash('sha256').update(file).digest().readUIntBE(0, 6);
+  return { id, file, title, member, state, raw, cat, date, note, stamp, test, wait };
+}
+
+function createTeamBoard({ root, fetcher, env, now = Date.now }) {
+  const file = path.join(root, 'team-board-v1.json');
+  let snapshot = { ref: '', checkedAt: '', items: [] },
+    inFlight,
+    nextCheck = 0,
+    retryAt = 0,
+    error = '';
+  try {
+    const cached = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (
+      SHA.test(cached.ref) &&
+      Number.isFinite(Date.parse(cached.checkedAt)) &&
+      Array.isArray(cached.items) &&
+      cached.items.every((item) => SHA.test(item.sha) && FILE.test(item.card.file))
+    ) {
+      snapshot = cached;
+      // Reclassify unambiguous cached headers even before the first network read.
+      if (snapshot.statusVersion !== STATUS_VERSION) {
+        for (const { card } of snapshot.items) {
+          if (!['等待中', '待核对'].includes(card.state)) continue;
+          const key = statusKey(String(card.raw || ''));
+          if (key === '已暂停' || key === '已替代') {
+            const parsed = parseCard(card.file, '状态：' + card.raw);
+            Object.assign(card, { state: parsed.state, note: parsed.note, wait: '' });
+          }
+        }
+      }
+    }
+  } catch {
+    /* A missing or corrupt summary is rebuilt without touching account data. */
+  }
+  function result() {
+    return {
+      ref: snapshot.ref,
+      checkedAt: snapshot.checkedAt,
+      cards: snapshot.items.map((item) => item.card),
+      stale: !!error || !snapshot.ref || now() - Date.parse(snapshot.checkedAt) > 120000,
+      partial: !!snapshot.skipped,
+      error: error || (snapshot.skipped ? '部分任务文件过大或格式异常，已跳过 ' + snapshot.skipped + ' 份。' : ''),
+    };
+  }
+  async function get(route) {
+    let token;
+    try {
+      token = env.MUSE_TASKS_READ_TOKEN;
+    } catch {
+      throw Error('无法读取 GitHub 令牌，请在派单设置里检查。');
+    }
+    if (!token) throw Error('请在 GitHub 派单设置中配置任务仓只读令牌。');
+    const signal = AbortSignal.timeout(12000);
+    let response;
+    try {
+      response = await fetcher(BASE + route, {
+        method: 'GET',
+        signal,
+        redirect: 'error',
+        cache: 'no-store',
+        headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + token },
+      });
+    } catch (err) {
+      throw networkFailure(err, signal);
+    }
+    if (!response.ok) throw httpFailure(response, now());
+    try {
+      return await response.json();
+    } catch {
+      throw Error('GitHub 返回的任务数据无法读取。');
+    }
+  }
+  async function tree(sha) {
+    if (!SHA.test(sha)) throw Error('任务仓目录编号无效。');
+    const doc = await get('/git/trees/' + sha);
+    if (doc?.sha !== sha || doc.truncated !== false || !Array.isArray(doc.tree)) throw Error('任务仓目录不完整。');
+    return doc.tree;
+  }
+  async function update() {
+    const commits = await get('/commits?per_page=1');
+    const ref = commits?.[0]?.sha;
+    if (!SHA.test(ref)) throw Error('无法确认任务仓默认分支。');
+    // Old summaries can be truncated or omit the pause reason. Re-read affected cards once.
+    const recheck = (item) => snapshot.statusVersion !== STATUS_VERSION &&
+      ['等待中', '已暂停', '待核对', '已替代'].includes(item.card.state);
+    if (snapshot.ref === ref && !snapshot.items.some(recheck)) return snapshot;
+    const rootTree = await tree(commits[0].commit?.tree?.sha);
+    const folder = rootTree.find((e) => e.type === 'tree' && e.path === 'tasks');
+    if (!folder) throw Error('未找到任务仓的 tasks 目录。');
+    const files = (await tree(folder.sha)).filter((e) => /\.md$/i.test(e.path));
+    const cached = new Map(snapshot.items.map((e) => [e.card.file, e]));
+    const items = new Array(files.length);
+    let next = 0,
+      failed;
+    async function worker() {
+      while (!failed && next < files.length) {
+        const i = next++,
+          { path: name, sha, type, mode, size } = files[i];
+        if (
+          type !== 'blob' ||
+          !['100644', '100755'].includes(mode) ||
+          !FILE.test(name) ||
+          RESTRICTED_FILE.test(name) ||
+          !SHA.test(sha) ||
+          !Number.isInteger(size) ||
+          size < 0 ||
+          size > MAX_BYTES
+        )
+          continue;
+        const previous = cached.get(name);
+        if (previous?.sha === sha && !recheck(previous)) {
+          items[i] = previous;
+          continue;
+        }
+        try {
+          const blob = await get('/git/blobs/' + sha);
+          if (
+            blob?.sha !== sha ||
+            blob.encoding !== 'base64' ||
+            typeof blob.content !== 'string' ||
+            blob.content.length > MAX_BYTES * 2
+          )
+            throw Error('任务文件与仓库快照不一致。');
+          const bytes = Buffer.from(blob.content, 'base64');
+          if (bytes.length !== size) throw Error('任务文件未完整下载。');
+          let markdown;
+          try {
+            markdown = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+          } catch {
+            continue;
+          }
+          items[i] = { sha, card: parseCard(name, markdown) };
+        } catch (err) {
+          failed ||= err;
+        }
+      }
+    }
+    await Promise.all([worker(), worker(), worker()]);
+    if (failed) throw failed;
+    const complete = items.filter(Boolean);
+    return { ref, statusVersion: STATUS_VERSION, items: complete, skipped: files.length - complete.length };
+  }
+  function read({ force = false, cachedOnly = false } = {}) {
+    if (cachedOnly) return Promise.resolve(result());
+    if (inFlight) return inFlight;
+    if (now() < retryAt || (!force && now() < nextCheck)) return Promise.resolve(result());
+    inFlight = update()
+      .then(
+        (next) => {
+          const changed = next !== snapshot;
+          snapshot = { ...next, checkedAt: new Date(now()).toISOString() };
+          error = '';
+          if (changed) {
+            try {
+              atomicWrite(file, JSON.stringify(snapshot));
+            } catch {
+              error = '已读取最新看板，但暂时无法保存离线缓存。';
+            }
+          }
+        },
+        (err) => {
+          error = err.message;
+          if (err.delay) retryAt = now() + err.delay;
+        },
+      )
+      .then(() => {
+        nextCheck = now() + 30000;
+        return result();
+      })
+      .finally(() => {
+        inFlight = null;
+      });
+    return inFlight;
+  }
+  return { read };
+}
+module.exports = { createTeamBoard, parseCard };
