@@ -25,6 +25,9 @@ function taskInfo(markdown) {
   const name = label => field(markdown, label).replace(/\s*[（(][^\n]*[）)]$/, '').trim();
   const data = { controller: name('主控'), member: name('负责人'), status: field(markdown, '状态'), attempt: field(markdown, '派单轮次'), receipt: field(markdown, '领单回执', { optional: true }) };
   if (!NAME.test(data.controller) || !NAME.test(data.member) || !/^[1-9]\d{0,7}$/.test(data.attempt)) throw Error('主控、负责人或派单轮次格式无效');
+  const channel = field(markdown,'派单渠道',{optional:true});
+  if (/^(?:Muse\s*(?:互联|Network)|互联)$/i.test(channel)) data.network = true;
+  else if (channel && !/^(?:GitHub|Manager|网页|GitHub\s*派单)$/i.test(channel)) throw Error('无法识别派单渠道，已暂停网页通知');
   return data;
 }
 function authorize(cfg, spec, task) {
@@ -72,18 +75,25 @@ function diskLedger(dir) {
     }
   };
 }
-async function run(cfg, spec, io, ledger) {
-  const { repo, task, ref, operation = 'send' } = spec;
+// Only GitHub reads here. A queued notification can become obsolete before
+// its composer is ready, and checking it must never reserve or enqueue a job.
+async function inspectAssignment(cfg, spec, github) {
+  const { repo, task, ref } = spec;
   if (!/^[a-z\d_.-]+\/[a-z\d_.-]+$/i.test(repo || '') || cfg.repository?.toLowerCase() !== repo.toLowerCase() ||
-      !TASK.test(task || '') || !SHA.test(ref || '') || !['send','status'].includes(operation)) throw Error('仓库、任务路径、提交或操作无效');
-  const before = await io.github(repo, task, ref);
+      !TASK.test(task || '') || typeof ref !== 'string' || !SHA.test(ref)) throw Error('仓库、任务路径、提交或操作无效');
+  const before = await github(repo, task, ref);
   const assignment = taskInfo(before.text);
   const accountId = authorize(cfg, spec, assignment);
   const id = noticeId(repo, task, assignment);
-  const current = await io.github(repo, task);
+  const current = await github(repo, task);
   const live = taskInfo(current.text);
   if (['controller','member','attempt'].some(k => assignment[k] !== live[k])) throw Error('任务已改派或轮次已变化');
   const result = state => ({ noticeId: id, controller: live.controller, member: live.member, attempt: live.attempt, state });
+  const requireUnchanged = () => {
+    if (!PENDING.has(assignment.status) || assignment.receipt || before.revision !== current.revision || before.text !== current.text)
+      throw Error('任务文件已更新，请用当前派单提交重新提交');
+  };
+  let outcome;
   if (live.receipt === id + ' ' + live.member && ['已领','已接单','已接单未开始','排队','进行中','正在干','待审核','待验收','已完成'].includes(live.status)) {
     const receipt={...result('claimed'),taskStatus:live.status};
     // Completion and result writeback are separate. Never infer either
@@ -95,9 +105,22 @@ async function run(cfg, spec, io, ledger) {
         if(evidence===live.receipt || (SHA.test(commit)&&commit!==field(before.text,'结果提交',{optional:true})))receipt.resultConfirmed=true;
       }catch{ /* Ambiguous optional fields cannot establish writeback. */ }
     }
-    return receipt;
-  }
-  if (live.receipt || !PENDING.has(live.status)) return result('not-pending');
+    outcome = receipt;
+  } else if (live.receipt || !PENDING.has(live.status)) outcome = result('not-pending');
+  else if (assignment.network || live.network) outcome = result('network-routed');
+  return { id, accountId, live, result, outcome, requireUnchanged };
+}
+async function checkNotice(cfg, spec, github, expectedId) {
+  const { id, live, result, outcome, requireUnchanged } = await inspectAssignment(cfg, spec, github);
+  if (id !== expectedId) throw Error('通知编号与原派单不匹配');
+  if (!outcome) requireUnchanged();
+  return { ...(outcome || result('pending')), taskStatus: live.status };
+}
+async function run(cfg, spec, io, ledger) {
+  const { repo, task, ref, operation = 'send' } = spec;
+  if (!['send','status'].includes(operation)) throw Error('仓库、任务路径、提交或操作无效');
+  const { id, accountId, live, result, outcome, requireUnchanged } = await inspectAssignment(cfg, spec, io.github);
+  if (outcome) return outcome;
   const old = await ledger.get(id);
   if (old?.managerTaskId) {
     if (old.accountId !== accountId) throw Error('通知已绑定其他账号，请开新派单轮次');
@@ -116,7 +139,7 @@ async function run(cfg, spec, io, ledger) {
     return result('submission-uncertain');
   }
   if (operation === 'status') return result('not-queued');
-  if (!PENDING.has(assignment.status) || assignment.receipt || before.revision !== current.revision) throw Error('任务文件已更新，请用当前派单提交重新提交');
+  requireUnchanged();
   const status = await io.manager('/v1/status');
   if (status.allowSubmit !== true || status.claimNoticeNoAutoApprove !== true) throw Error('需要支持领单通知的新版本 Manager 并开启网页发送');
   const accounts = await io.manager('/v1/accounts');
@@ -141,4 +164,4 @@ async function run(cfg, spec, io, ledger) {
     return { ...result('queued'), managerTaskId };
   } catch { return result('submission-uncertain'); }
 }
-module.exports = { run, taskInfo, diskLedger, githubReader, UUID, SHA, NAME, TASK };
+module.exports = { run, checkNotice, taskInfo, diskLedger, githubReader, UUID, SHA, NAME, TASK };

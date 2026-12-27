@@ -72,8 +72,8 @@ async function createAccount(page, name) {
     await page.locator('.account-row.active .account-edit').click();
     await page.locator('#account-name-input').fill('主账号 · 已保存'); await page.locator('#account-confirmed').check(); await page.locator('#confirm').click();
     await expect(page.locator('#active-name')).toHaveText('主账号 · 已保存');
-    await page.locator('#add-prompt').click(); await page.locator('#prompt-title').fill('整理方案'); await page.locator('#prompt-body').fill('请给出三个创意方案'); await page.locator('#confirm').click();
-    await expect(page.locator('.prompt-copy')).toHaveText('整理方案'); await page.locator('.prompt-copy').click();
+    await page.locator('#tools-button').click(); await page.locator('#add-prompt').click(); await page.locator('#prompt-title').fill('整理方案'); await page.locator('#prompt-body').fill('请给出三个创意方案'); await page.locator('#confirm').click();
+    await page.locator('#tools-button').click(); await expect(page.locator('.prompt-copy')).toHaveText('整理方案'); await page.locator('.prompt-copy').click();
     const clipboard = await app.evaluate(({ clipboard }) => clipboard.readText()); if (clipboard !== '请给出三个创意方案') throw new Error('Prompt copying failed');
     await page.locator('#search').fill('不存在的账号'); await expect(page.locator('.list-empty')).toContainText('没有匹配'); await page.locator('#search').fill('');
     await page.locator('#settings').click(); await page.locator('#website-input').fill('javascript:alert(1)'); await page.locator('#confirm').click(); await expect(page.locator('#dialog-error')).toBeVisible(); await page.locator('#cancel').click();

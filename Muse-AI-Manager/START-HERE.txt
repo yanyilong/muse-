@@ -1,4 +1,5 @@
-Muse AI Manager 1.5.2 — 主控主动派单试用
+Muse AI Manager 2.3.0 — 绿色版使用说明请见 scripts/green/START-HERE.txt
+以下为旧版 Issue 派单试用说明，2.2 无需启用 Issue。
 ======================================
 
 升级：同一个 Windows 用户下，完全退出旧 Manager，把此 ZIP 解压到新目录。

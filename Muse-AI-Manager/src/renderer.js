@@ -65,6 +65,10 @@ $('#accounts').addEventListener('drop', event => {
   render();
 });
 function render() {
+  window.museHealth?.update(model);
+  window.museNetwork?.update(model);
+  window.teamChat.update(model);
+  window.workbench?.update(model);
   $('#account-count').textContent = model.accounts.length;
   const query = $('#search').value.trim().toLowerCase();
   const list = displayAccounts().filter(a => [a.name, a.note, a.email, a.profile?.role, ...(a.profile?.skills || [])].join(' ').toLowerCase().includes(query));
@@ -75,15 +79,47 @@ function render() {
     for (const a of list) {
       const row = el('div', 'account-row' + (a.id === model.activeId ? ' active' : '')); row.setAttribute('role', 'listitem'); row.dataset.id = a.id;
       const select = el('button', 'account-select'); select.setAttribute('aria-pressed', String(a.id === model.activeId)); select.title = a.note ? `${a.name}\n${a.note}` : a.name;
-      select.append(el('span', 'avatar', Array.from(a.name)[0].toUpperCase()));
+      const avatar=el('span','avatar');
+      const tint=Array.from(a.name).reduce((sum,ch)=>sum+ch.codePointAt(0),0)%5;
+      avatar.dataset.tint=String(tint);
+      avatar.append(icon('orbit'));
+      if (a.loginMonitor) {
+        const status = el('span', 'ch-light');
+        status.dataset.login = a.loginMonitor.state;
+        status.setAttribute('aria-label', a.loginMonitor.label);
+        avatar.append(status);
+        select.title += ' · ' + a.loginMonitor.label + ' ' + date(a.loginMonitor.checkedAt);
+      }
+      select.append(avatar);
       const info = el('span', 'account-info');
-      const quotaLeft = typeof a.quota?.weekly_used_pct === 'number' ? ` · 周余 ${Math.max(0, 100 - a.quota.weekly_used_pct)}%` : '';
+      const left = Number.isFinite(a.quota?.weekly_used_pct) ? Math.min(100,Math.max(0,Math.round((100-a.quota.weekly_used_pct)*10)/10)) : null;
+      const quotaLeft = left===null ? '' : (a.quotaEval?.stale?'上次 ':'周余 ')+left+'%';
       const healthHint = a.healthStatus === 'restricted' ? ' · 受限跳过' : a.cooldown?.cooling ? ` · 冷却 ${Math.ceil(a.cooldown.remainingSeconds / 60)}m` : a.quotaEval?.depleted ? ' · 周额度耗尽' : '';
-      info.append(el('span', 'account-name', a.name), el('span', 'account-note', (a.profile?.role ? `${a.profile.role} · ${a.workload?.open || 0} 条待办${a.profile.enabled ? '' : ' · 暂停'}` : a.confirmed ? '已标记登录 · ' + (a.note || '独立空间') : a.note || '请在网页登录') + quotaLeft + (fixedBalance(a.quota) ? ' · 固定 ' + fixedBalance(a.quota) : '') + healthHint)); select.append(info);
+      const subline=['expired','expiring'].includes(a.loginMonitor?.state)?a.loginMonitor.label:a.profile?.enabled===false?'已暂停接单':healthHint?healthHint.slice(3):
+        !a.confirmed?'请核对登录':a.profile?.role || a.note || '已标记登录';
+      const balance=fixedBalance(a.quota);
+      info.append(el('span','account-name',a.name),el('span','account-note',subline));
+      select.append(info);
+      if(quotaLeft||balance){
+        const reading=el('span','account-quota');
+        const weekly=el('span',a.quotaEval?.stale?'old':a.quota.weekly_used_pct>=80?'low':'',quotaLeft);
+        if (left !== null) {
+          reading.append(weekly);
+          const meter = el('progress', 'week-meter');
+          meter.setAttribute('aria-label', a.quotaEval?.stale ? '上次周额度剩余' : '周额度剩余');
+          meter.max = 100;
+          meter.value = left;
+          reading.append(meter);
+        }
+        if (balance) reading.append(el('small','', '固定 '+balance.replace(/\s*词元$/,'')));
+        select.title+=' · '+quotaLeft+(balance?' · 固定 '+balance:'')+' · '+date(a.quota?.checked_at);
+        select.append(reading);
+      }
       select.onclick = () => perform(async () => { taskPanel = false; await syncOverlay(); model = await call('select', a.id); render(); });
       const edit = el('button', 'icon-button account-edit'); edit.append(icon('edit')); edit.setAttribute('aria-label', `编辑 ${a.name}`); edit.title = '编辑账号'; edit.onclick = () => openAccount(a);
       if (!query && list.length > 1) {
-        const orderHandle = el('button', 'icon-button account-order', '⠿');
+        const orderHandle = el('button', 'icon-button account-order');
+        orderHandle.append(icon('grip'));
         orderHandle.type = 'button'; orderHandle.draggable = !busy; orderHandle.disabled = busy;
         orderHandle.title = '拖动排序，或按方向键上移 / 下移';
         orderHandle.setAttribute('aria-label', `排序 ${a.name}：按上键或下键移动`);
@@ -119,13 +155,15 @@ function render() {
   }
   const a = active();
   $('#active-name').textContent = a?.name || 'Muse 工作区';
+  $('#quick-chat').hidden = a?.platformId !== 'muse' || taskPanel;
   $('#verification').hidden = !a?.verificationConfigured; $('#verification').disabled = busy;
   $('.version').textContent = 'v' + (model.version || '1.0.1');
   const website = model.platforms?.find(p => p.id === a?.platformId)?.url || model.website;
   try { $('#page-url').textContent = new URL(page.id === a?.id && page.url ? page.url : website).hostname; } catch { $('#page-url').textContent = website; }
   $('#welcome').hidden = Boolean(a) || taskPanel; $('#page-error').hidden = !a || !page.error || taskPanel;
-  $('#task-panel').hidden = !taskPanel; $('#tasks-button').classList.toggle('selected', taskPanel);
-  $('#task-count').textContent = (model.tasks || []).filter(t => !['completed', 'cancelled'].includes(t.status)).length;
+  $('#task-panel').hidden = !taskPanel; $('#tasks-button').setAttribute('aria-expanded', String(taskPanel));
+  const unresolved = (model.tasks || []).filter(t => queueGroup(t) === 'review').length;
+  $('#task-count').textContent = unresolved ? unresolved + ' 待处理' : '';
   if (taskPanel) renderTasks();
   $('#error-detail').textContent = page.error || '';
   for (const id of ['reload', 'home', 'save', 'zoom-in', 'zoom-out', 'zoom-reset']) $('#' + id).disabled = !a || busy;
@@ -163,8 +201,15 @@ async function showDialog(title, contents, action, confirm = '保存', danger = 
   }
 }
 function closeDialog() { if (dialogSaving) return; $('#dialog').close(); }
-function syncOverlay() { return call('overlay', !$('#team-board').hidden || taskPanel || switchingDialog || $('#dialog').open); }
+function syncOverlay() { return call('overlay', !$('#team-board').hidden || taskPanel || switchingDialog || $('#dialog').open || $('#network-hub').open || $('#chat-space').open || $('#workbench').open); }
+$('#network-button').onclick=()=>window.museNetwork.open();
+$('#workbench-button').onclick=()=>Promise.resolve(window.workbench.open()).catch(err=>toast(err.message,true));
+$('#chat-button').onclick=()=>window.teamChat.open();
+window.muse.onChatPreview?.(entry => window.teamChat.preview(entry));
+$('#quick-chat').onclick=()=>window.teamChat.open(model.activeId);
+$('#health-button').onclick=()=>window.museHealth.open().catch(err=>toast(err.message,true));
 $('#board-from-tasks').onclick = () => $('#board-button').click();
+let boardEntry = '#board-button';
 const teamBoardUI=createBoardView($('#team-board'),{
   call, getAccounts:()=>model.accounts,
   applyQuota(id, state) {
@@ -178,20 +223,23 @@ const teamBoardUI=createBoardView($('#team-board'),{
   },
   exit:()=>{
     $('.app').inert=false;
-    $(taskPanel ? '#board-from-tasks' : '#board-button').focus();
+    $(taskPanel ? '#board-from-tasks' : boardEntry).focus();
     syncOverlay().catch(err=>toast(err.message,true));
   }
 });
-$('#board-button').onclick=async()=>{
+$('#board-button').onclick=()=>openTeamBoard(false);
+$('#messages-button').onclick=()=>openTeamBoard(true);
+async function openTeamBoard(messages){
   try {
     await call('overlay',true);
     $('.app').inert=true;
-    teamBoardUI.open();
+    boardEntry = messages ? '#messages-button' : '#board-button';
+    teamBoardUI.open(messages);
   } catch(err) {
     teamBoardUI.close();
     toast(err.message,true);
   }
-};
+}
 $('#dialog').addEventListener('close', () => { syncOverlay().catch(err => toast(err.message, true)); });
 $('#dialog').addEventListener('cancel', event => { if (dialogSaving) event.preventDefault(); });
 $('#dialog-close').onclick = closeDialog; $('#cancel').onclick = closeDialog;
@@ -209,7 +257,7 @@ function openAccount(a) {
     field('收验证码链接（可选，加密保存）', { id: 'verification-url-input', placeholder: a?.verificationConfigured ? '已保存，留空保留；输入新链接替换' : 'https://...', maxLength: 4096 }),
     el('p', 'dialog-info', '只需要填写一个名称。密码和验证码直接在 Muse 网页中输入。')];
   const profile = a?.profile || { role: '', skills: [], instructions: '', enabled: true, maxOpenTasks: 3 };
-  const roleFields = el('details', 'settings-details'); roleFields.open = true; roleFields.append(el('summary', '', '账号职责与 AI 分配'),
+  const roleFields = el('details', 'settings-details'); roleFields.append(el('summary', '', '高级设置 · 工作要求与自动分配'),
     field('职责 / 用途', { id: 'account-role', value: profile.role, maxLength: 100, placeholder: '例如：资料调研、文案写作、编程开发' }),
     field('能力标签（用逗号分隔）', { id: 'account-skills', value: profile.skills.join('，'), maxLength: 1000, placeholder: '例如：调研，检索，research', help: '这是你设定的分工，AI 根据这些标签挑选账号。' }),
     field('工作要求（每次任务自动附加）', { id: 'account-instructions', value: profile.instructions, maxLength: 4000, textarea: true, placeholder: '例如：给出可核对的来源，区分事实和推测。' }),
@@ -281,6 +329,12 @@ $('#settings').onclick = () => {
   const open = el('button', 'secondary'); open.append(icon('folder'), document.createTextNode('打开数据目录')); open.onclick = () => call('open-data').catch(err => toast(err.message, true)); contents.push(open);
   contents.push(el('p', 'dialog-info', '登录态会随 Cookie 变化、账号切换和正常退出自动保存。网站登录过期或主动退出登录后，需要再次验证。'));
   showDialog('设置', contents, async () => { model = await call('settings', { platformId: $('#settings-platform').value, website: $('#website-input').value, adapter: { composerSelector: $('#composer-selector').value, submitSelector: $('#submit-selector').value }, automation: { enabled: $('#api-enabled').checked, port: Number($('#api-port').value), allowSubmit: $('#allow-submit').checked, autoApprove: $('#api-auto-approve').checked, maxConcurrency: Number($('#api-max-concurrency').value) || 5, promptMode: $('#api-prompt-mode').value, studioUrl: $('#api-studio-url').value } }); render(); toast('网站与 AI 接入设置已保存'); }).then(() => {
+    if ($('#settings').dataset.focusSend) {
+      delete $('#settings').dataset.focusSend;
+      apiDetails.open=true;
+      $('#allow-submit').focus();
+      $('#allow-submit').scrollIntoView({block:'center'});
+    }
     $('#settings-platform').onchange = () => { const p = model.platforms.find(p => p.id === $('#settings-platform').value); $('#website-input').value = p.url; $('#composer-selector').value = p.adapter?.composerSelector || ''; $('#submit-selector').value = p.adapter?.submitSelector || ''; };
   }).catch(err => toast(err.message, true));
 };
@@ -311,6 +365,10 @@ const claimTime = new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric'
 function hasClaimReceipt(job) {
   return job?.claimReceipt?.state==='claimed' && job.claimReceipt.noticeId===job.title;
 }
+function noticeWaitLabel(t) {
+  return t?.status==='pending' && t.noticeWait
+    ? ({busy:'等待会话空闲',loading:'正在唤醒 Muse',github:'等待 GitHub 核对'}[t.noticeWait.kind] || '等待自动复查') : '';
+}
 function claimProgress(t, linked, open) {
   const controller = t.source==='github-claim-controller' ? t : linked;
   const job = t===controller ? linked : t;
@@ -326,16 +384,17 @@ function claimProgress(t, linked, open) {
     : run.draftVerifiedAt ? '回车发送' : '草稿核对';
   const problem = failed(controller) || transferError ? controller : job;
   const cancelled = (job || controller).status==='cancelled';
-  const skipped = !job && (receipt || dispatch?.state==='not-pending');
+  const networkRouted=dispatch?.state==='network-routed';
+  const skipped = !!job?.noticeSkipped || (!job && (receipt || dispatch?.state==='not-pending'||networkRouted));
   const archived = !job && dispatch?.managerTaskId && !receipt;
   const inactive = cancelled || skipped || error || archived;
-  const status = error ? error+'需处理' : cancelled ? '已取消' : receipt?.resultConfirmedAt ? '结果已回写'
+  const status = noticeWaitLabel(job) || (job?.noticeSkipped ? '已跳过提醒 · '+job.noticeSkipped.taskStatus : '') || (error ? error+'需处理' : cancelled ? '已取消' : receipt?.resultConfirmedAt ? '结果已回写'
     : receipt?.completedAt ? '任务已完成，待核对回写' : receipt ? '已领单'+(receipt.taskStatus?' · '+receipt.taskStatus:'')
-    : skipped ? '任务非待领' : archived ? '原通知记录不可用'
+    : networkRouted ? '指定互联 · 未发网页通知' : skipped ? '任务非待领' : archived ? '原通知记录不可用'
     : !job ? controller.status==='completed' ? '核对提交中' : '主控撰写中'
     : job.status==='completed' && !run.verifiedNotice ? '送达未核实'
     : run.verifiedNotice ? '等待领单回执' : run.enterAttemptedAt ? '等待网页确认'
-    : run.draftVerifiedAt ? '等待发送' : job.status==='pending' ? '通知已排队' : '准备草稿';
+    : run.draftVerifiedAt ? '等待发送' : job.status==='pending' ? '通知已排队' : '准备草稿');
   const details = el('details','task-requirements claim-progress');
   details.open = open;
   details.append(el('summary',error?'claim-error':'','派单进度 · '+status));
@@ -361,14 +420,14 @@ function claimProgress(t, linked, open) {
       stages.append(row);
     }
     const unverified = '未核实';
-    const attempted = run.enterAttemptedAt || run.verifiedNotice || receipt;
+    const attempted = !job?.noticeSkipped && (run.enterAttemptedAt || run.verifiedNotice || receipt);
     step('主控撰写',controller?.completedAt,controller?.completedAt,'本地已完成',controller?'等待中':'跳过 · 无关联记录');
     step('提交核对与转发',assignment?.checkedAt,assignment?.checkedAt,'提交已核对',job || receipt ? unverified : '等待中');
     step('接收派单',job,job?.createdAt,'已入队',archived ? unverified : '等待中');
     step('草稿核对',run.draftVerifiedAt,run.draftVerifiedAt,'已核对',job && attempted ? unverified : '等待中');
-    step('回车发送',run.enterAttemptedAt,run.enterAttemptedAt,'已按回车',job && (run.verifiedNotice || receipt) ? unverified : '等待中');
-    step('会话消息',run.messageSeenAt,run.messageSeenAt,'已出现',job && (run.verifiedNotice || receipt || error==='网页确认') ? unverified : '等待中');
-    step('网页确认',run.verifiedNotice,run.verifiedNotice && job.submittedAt,'已送达',job && receipt ? unverified : '等待中');
+    step('回车发送',run.enterAttemptedAt,run.enterAttemptedAt,'已按回车',job && !skipped && (run.verifiedNotice || receipt) ? unverified : '等待中');
+    step('会话消息',run.messageSeenAt,run.messageSeenAt,'已出现',job && !skipped && (run.verifiedNotice || receipt || error==='网页确认') ? unverified : '等待中');
+    step('网页确认',run.verifiedNotice,run.verifiedNotice && job.submittedAt,'已送达',job && !skipped && receipt ? unverified : '等待中');
     if (error==='收集回复') step('收集回复');
     step('GitHub 回执',receipt,receipt?.checkedAt,'已领单',attempted && !cancelled ? '待回执' : '等待中');
     step('子 Muse 执行',receipt?.completedAt,receipt?.completedAt,'已完成',receipt?.taskStatus || '等待中');
@@ -376,11 +435,22 @@ function claimProgress(t, linked, open) {
     details.append(stages);
   }
 }
+let queueScope='all';
+function queueGroup(task){
+  if (['completed','cancelled'].includes(task.status))return 'ended';
+  if (['running','waiting_response'].includes(task.status))return 'working';
+  return task.status==='pending'?'waiting':'review';
+}
+$('#queue-states').onclick=e=>{
+  const target=e.target.closest('[data-scope]');
+  if(target){queueScope=target.dataset.scope;renderTasks();}
+};
 function renderTasks() {
   const team = teamTab === 'accounts';
+  $('#queue-controls').hidden=team;
   $('#tasks-tab').setAttribute('aria-selected', String(!team)); $('#team-tab').setAttribute('aria-selected', String(team));
   $('#tasks-tab').tabIndex = team ? -1 : 0; $('#team-tab').tabIndex = team ? 0 : -1;
-  $('#task-list').hidden = team; $('#team-list').hidden = !team; $('#task-filter-label').hidden = team; $('#sync-sessions').hidden = !team; $('#apply-roles').hidden = !team; $('#archive-tasks').hidden = team;
+  $('#task-list').hidden = team; $('#team-list').hidden = !team; $('#task-filter-label').hidden = team; $('#apply-roles').hidden = !team; $('#archive-tasks').hidden = team;
   $('#api-status').textContent = model.api?.running ? `AI 接口已启用 · ${model.api.baseUrl}${model.automation?.autoApprove !== false ? ' · 权限自动单次审批已开' : ''}` : 'AI 接口未启用 · 可在设置中开启';
   $('#new-task').disabled = !model.accounts.length;
   $('#batch-tasks').disabled = !model.accounts.length;
@@ -389,10 +459,17 @@ function renderTasks() {
   const expanded = new Set(Array.from(document.querySelectorAll('#task-list .claim-progress[open]'),panel=>panel.closest('.task-row').dataset.id));
   const pairs = claimPairs(model.tasks || []);
   $('#task-list').replaceChildren();
-  const filtered = (model.tasks || []).filter(t => !taskFilter || t.accountId === taskFilter);
-  if (!filtered.length) $('#task-list').append(el('div', 'task-empty', '还没有任务。安排一条任务，或批量分配不同任务。'));
+  const matching = (model.tasks || []).filter(t => !taskFilter || t.accountId === taskFilter);
+  for(const b of $('#queue-states').children){
+    const scope=b.dataset.scope;
+    b.setAttribute('aria-pressed',String(queueScope===scope));
+    b.querySelector('b').textContent=scope==='all'?matching.length:matching.filter(t=>queueGroup(t)===scope).length;
+  }
+  const filtered = matching.filter(t=>queueScope==='all'||queueGroup(t)===queueScope);
+  if (!filtered.length) $('#task-list').append(el('div', 'task-empty', queueScope==='all'?'暂无本机执行记录。':'当前筛选下没有任务。'));
   for (const t of [...filtered].reverse()) {
     const row = el('article', 'task-row'); row.dataset.id = t.id;
+    row.dataset.group=queueGroup(t);
     const heading = el('div', 'task-heading');
     const titleWrap = el('div', '');
     const titleEl = el('h3', '', t.title);
@@ -402,10 +479,12 @@ function renderTasks() {
     else if (t.kind === 'image') badges.append(el('span', 'task-badge kind-image', '图片'));
     if (t.source === 'studio') badges.append(el('span', 'task-badge src-studio', '视频创作台'));
     else if (t.source === 'deepseek') badges.append(el('span', 'task-badge src-deepseek', 'DeepSeek'));
+    else if (t.source === 'manager-chat') badges.append(el('span', 'task-badge', t.chatRoomId ? '群聊 · '+t.chatRoomName : '单聊'));
     if (badges.childNodes.length) titleEl.append(badges);
     const checkingNotice = t.source==='github-claim-notice' && !t.execution?.verifiedNotice &&
       ['sending','verifying_notice'].includes(t.execution?.stage);
     const stateLabel = hasClaimReceipt(t) ? 'GitHub 已领单'
+      : t.noticeSkipped ? '已跳过提醒' : noticeWaitLabel(t) ? noticeWaitLabel(t)
       : checkingNotice && t.status==='waiting_response' ? '正在核对送达'
       : checkingNotice && t.errorCode==='SUBMISSION_UNCONFIRMED' && t.status==='needs_attention' ? '未确认送达'
       : (t.kind === 'video' || t.kind === 'image') && t.status === 'waiting_response' && t.progress
@@ -451,6 +530,7 @@ function renderTeam() {
     }
     const balance = fixedBalance(a.quota);
     if (balance) identity.append(el('span', 'fixed-balance', ['固定额度 ' + balance, fixedExpiry(a.quota)].filter(Boolean).join(' · ')));
+    if (a.quota?.checked_at) identity.append(el('small', 'team-email', '上次读取 ' + date(a.quota.checked_at)));
     if (a.healthStatus === 'restricted') {
       identity.append(el('span', 'status-pill restricted', '受限 / 异常已跳过'));
     } else if (a.cooldown?.cooling) {
@@ -469,6 +549,7 @@ function renderTeam() {
       model = res.state;
       render();
       const q = res.quota;
+      if (q.busy || q.cached) return toast(a.name + ' · ' + (q.busyReason || '未取得新读数') + '，显示上次记录', true);
       toast(a.name + (Number.isFinite(q?.weekly_used_pct) ? ' 周额度剩余 ' + Math.max(0, 100 - q.weekly_used_pct) + '%' : ' 周额度未获取') + (fixedBalance(q) ? ' · 固定 ' + fixedBalance(q) : ''));
     });
     actions.append(edit, quotaBtn);
@@ -477,7 +558,7 @@ function renderTeam() {
       resetBtn.onclick = () => perform(async () => { model = await call('reset-account-health', a.id); render(); toast(`已重置「${a.name}」的冷却与异常状态`); });
       actions.append(resetBtn);
     }
-    const inspect = el('button', 'text-button', '查看任务'); inspect.onclick=()=>{taskFilter=a.id;teamTab='tasks';renderTasks();};
+    const inspect = el('button', 'text-button', '查看任务'); inspect.onclick=()=>{taskFilter=a.id;queueScope='all';teamTab='tasks';renderTasks();};
     actions.append(inspect);
     row.append(identity,skills,work,actions);list.append(row);
   }
@@ -525,7 +606,8 @@ async function openClaim() {
   const iw=opts.issueWatch || {};
   const issueText={paused:'旧 Issue 自动派单已暂停',disabled:'Issue 自动派单未启用',idle:'Issue 自动派单正在初始化',baseline:'Issue #'+iw.issue+' 基线已建立，请现在发送新评论',watching:'Issue #'+iw.issue+' 正在监听，待重试 '+iw.pending+' 项',error:'Issue 监听失败：'+iw.error}[iw.state];
   const labels={
-    pending:'待重试',queued:'通知已排队',claimed:'已领单',blocked:'无法通知',rejected:'身份已撤销',
+    'network-routed':'已指定 Muse 互联，跳过网页通知',
+    'waiting-ready':'等待自动复查',pending:'待重试',queued:'通知已排队',claimed:'已领单',blocked:'无法通知',rejected:'身份已撤销',
     'confirming-delivery':'正在核对送达','sent-awaiting-claim':'网页已确认通知，待领单',
     'replied-awaiting-claim':'已回复，待 GitHub 领单回执','not-pending':'任务非待领',
     'submission-uncertain':'未确认送达','delivery-blocked':'发送受阻','not-queued':'未发送',
@@ -601,21 +683,65 @@ async function openClaimToken(){
   },'加密保存');
   if(!current.canSave)$('#confirm').disabled=true;
 }
-async function openClaimConfig(opts) {
+async function openClaimConfig(opts, fromClaim = true) {
   const rows = opts.mappings.map((a,i)=>field(a.name,{id:'claim-role-'+i,value:a.role,maxLength:48,placeholder:'GitHub 任务卡角色名，例如诸葛或皮匠1'}));
   const back=el('button','secondary','返回 GitHub 派单');
   back.onclick=()=>openClaim().catch(e=>toast(e.message,true));
-  await showDialog('绑定任务角色',[el('p','dialog-info','填写 GitHub 任务卡使用的名字，每个角色只绑定一个 Muse 账号。留空不参与 GitHub 派单。'),...rows,back],async()=>{
+  await showDialog('绑定任务角色',[el('p','dialog-info','填写任务卡上的角色名，每个角色只绑定一个 Muse 账号。保存后自动加入团队看板并关联额度。留空不参与派单，已有任务仍按原负责人统计。'),...rows,...(fromClaim ? [back] : [])],async()=>{
     await call('claim-configure',opts.mappings.map((a,i)=>({id:a.id,role:$('#claim-role-'+i).value.trim()})));
-    toast('角色绑定已保存');
+    toast('已保存绑定，重新打开团队看板即可查看');
   });
 }
 $('#github-claim').onclick=()=>openClaim().catch(e=>toast(e.message,true));
 $('#batch-tasks').onclick=()=>openBatch().catch(e=>toast(e.message,true));
 $('#apply-roles').onclick=()=>perform(async()=>{const result=await call('profile-presets');toast(`已设置 ${result.assigned} 个账号的推荐职责，保留 ${result.preserved} 个已有分工`);});
-$('#sync-sessions').onclick=()=>perform(async()=>{const res=await call('sync-sessions');model=res.state;render();toast(`登录态校准完成：有效 ${res.summary.loggedIn} 个，未登录/过期 ${res.summary.notLoggedIn} 个`);});
-$('#tasks-button').onclick = () => { taskPanel = !taskPanel; syncOverlay().then(render).catch(err => toast(err.message, true)); };
-$('#archive-tasks').onclick = () => perform(async () => { model = await call('task-clear', { statuses: ['completed', 'cancelled', 'failed'] }); render(); toast('已清理已完成、取消和失败的历史任务'); });
+const toolsMenu = $('#tools-menu');
+toolsMenu.addEventListener('click', event => {
+  if (event.target.closest('button')) toolsMenu.hidePopover();
+}, true);
+$('#bind-accounts').onclick = () => call('claim-options').then(opts => openClaimConfig(opts, false)).catch(err => toast(err.message, true));
+$('#board-token').onclick = () => openClaimToken().catch(err => toast(err.message, true));
+
+function showLegacyTools(expanded) {
+  $('#legacy-tools').hidden = !expanded;
+  $('#legacy-toggle').setAttribute('aria-expanded', String(expanded));
+  if (!expanded) teamTab = 'tasks';
+}
+$('#legacy-toggle').onclick = () => {
+  showLegacyTools($('#legacy-tools').hidden);
+  renderTasks();
+};
+window.openExecutionLog = async (accountId = '') => {
+  // Keep the embedded browser hidden when switching from the chat dialog.
+  taskPanel = true;
+  if ($('#network-hub').open) $('#network-hub').close();
+  if ($('#chat-space').open) $('#chat-space').close();
+  taskFilter = model.accounts.some(a => a.id === accountId) ? accountId : '';
+  queueScope = 'all';
+  showLegacyTools(false);
+  try {
+    await syncOverlay();
+    render();
+    $('#task-panel').scrollTop = 0;
+    $('#task-back').focus();
+  } catch (err) {
+    taskPanel = false;
+    render();
+    syncOverlay().catch(() => {});
+    toast(err.message, true);
+  }
+};
+$('#tasks-button').onclick = () => window.openExecutionLog();
+$('#task-back').onclick = () => {
+  taskPanel = false;
+  render();
+  $('#tools-button').focus();
+  syncOverlay().catch(err => toast(err.message, true));
+};
+$('#archive-tasks').onclick = () => perform(async () => {
+  if (model.tasks.some(t => t.source === 'manager-chat' && ['completed','cancelled','failed'].includes(t.status)) &&
+      !window.confirm('将清理执行队列中的已完成、取消和失败记录。聊天会保留在本机历史中。确认继续？')) return;
+  model = await call('task-clear', { statuses: ['completed', 'cancelled', 'failed'] }); render(); toast('已清理已完成、取消和失败的历史任务'); });
 $('#new-task').onclick = () => {
   const scheduled = field('执行时间（可选，留空立即执行）', { id: 'task-scheduled' }); scheduled.querySelector('input').type = 'datetime-local';
   showDialog('安排账号任务', [selectField('执行账号', 'task-account', [{value:'',name:'按用途和负载自动分配'},...model.accounts.map(a => ({ value: a.id, name: `${a.profile?.role || '未分工'} · ${a.name}` }))], ''), selectField('任务用途','task-type',roleOptions(),''), field('任务标题（可选）', { id: 'task-title', maxLength: 100 }), field('发送给 Muse 的提示词', { id: 'task-prompt', textarea: true, maxLength: 20000 }), scheduled, selectField('执行方式', 'task-mode', [{value:'execute',name:'自动完成并收集结果'},{ value: 'prepare', name: '只准备草稿' }, { value: 'submit', name: '只发送，不收集结果' }], model.automation.allowSubmit?'execute':'prepare')], async () => { model = await call('task-add', { accountId: $('#task-account').value || undefined, taskType:$('#task-type').value, title: $('#task-title').value || undefined, prompt: $('#task-prompt').value, scheduledAt: $('#task-scheduled').value ? new Date($('#task-scheduled').value).toISOString() : undefined, mode: $('#task-mode').value }); render(); toast('任务已加入队列'); }, '加入队列').catch(err => toast(err.message, true));

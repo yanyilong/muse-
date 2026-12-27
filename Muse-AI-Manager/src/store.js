@@ -6,6 +6,8 @@ const {isNotice,verified}=require('./claim-proof');
 const { randomUUID } = require('node:crypto');
 const { normalizeProfile, ROLE_PRESETS } = require('./account-profile');
 const { normalizedJobs, requestFingerprint, planTasks } = require('./dispatch');
+const { readChatRooms, findRoom, saveRoom, prepareRound, checkDelivery } = require('./chat-rooms');
+const history = require('./chat-history');
 const MUSE_ADAPTER = { composerSelector: 'textarea[data-hatch-composer-prehydration-input="true"], textarea[aria-label="消息"], textarea[aria-label="Message"]', submitSelector: 'button[aria-label="发送"], button[aria-label="Send"]' };
 function isMuse(url) { try { const h = new URL(url).hostname; return h === 'muse.ai' || h.endsWith('.muse.ai'); } catch { return false; } }
 
@@ -30,6 +32,7 @@ function atomicWrite(file, data) {
 }
 class Store {
   constructor(root) {
+    this.root = root;
     this.file = path.join(root, 'accounts.json');
     this.state = {
       version: 1,
@@ -41,6 +44,7 @@ class Store {
       prompts: [],
       tasks: [],
       batches: [],
+      chatRooms: [],
       automation: { enabled: false, port: 17462, allowSubmit: false, maxConcurrency: 5, maxResponseTimeouts: 2, promptMode: 'auto', studioUrl: 'http://127.0.0.1:8787', autoApprove: true },
       platforms: [{ id: 'muse', name: 'Muse AI', url: 'https://muse.ai/', adapter: { ...MUSE_ADAPTER } }]
     };
@@ -50,6 +54,7 @@ class Store {
         loaded = JSON.parse(fs.readFileSync(this.file, 'utf8'));
         if (loaded.version !== 1 || !Array.isArray(loaded.accounts) || !Array.isArray(loaded.prompts)) throw new Error('invalid data');
         normalizeURL(loaded.website);
+        loaded.chatRooms = readChatRooms(loaded.chatRooms);
         const ids = new Set();
         for (const a of loaded.accounts) {
           if (!/^[a-f0-9-]{36}$/.test(a.id) || ids.has(a.id)) throw new Error('invalid account id');
@@ -76,6 +81,7 @@ class Store {
         loaded.aiSchemaVersion = 2;
       }
       loaded.batches ||= [];
+      history.recoverRecipients(loaded.tasks, loaded.batches);
       for (const a of loaded.accounts) {
         a.platformId ||= 'muse';
         a.profile = normalizeProfile(a.profile);
@@ -121,8 +127,9 @@ class Store {
     }
   }
   commit(next) {
+    history.archiveRemoved(this.root, this.state, next);
     if (fs.existsSync(this.file)) fs.copyFileSync(this.file, this.file + '.bak');
-    atomicWrite(this.file, JSON.stringify(next, null, 2));
+    atomicWrite(this.file, JSON.stringify(next));
     this.state = next;
   }
   get() { return structuredClone(this.state); }
@@ -217,17 +224,17 @@ class Store {
     next.platforms.push(platform); this.commit(next); return platform;
   }
   pruneFinished(next, maxKeep = 700) {
+    history.compactChats(next);
     if (next.tasks.length < 900) return;
-    const active = next.tasks.filter(t => !['completed', 'cancelled', 'failed'].includes(t.status));
-    const finished = next.tasks.filter(t => ['completed', 'cancelled', 'failed'].includes(t.status));
+    // Only the round-aware compactor can automatically remove a chat.
+    const disposable = t => !history.isChat(t) && ['completed', 'cancelled', 'failed'].includes(t.status);
+    const active = next.tasks.filter(t => !disposable(t));
+    const finished = next.tasks.filter(disposable);
     const keepFinished = Math.max(100, maxKeep - active.length);
     if (finished.length > keepFinished) {
       const kept = finished.slice(-keepFinished);
       const keptIds = new Set([...active, ...kept].map(t => t.id));
       next.tasks = next.tasks.filter(t => keptIds.has(t.id));
-    }
-    if (Array.isArray(next.batches) && next.batches.length > 500) {
-      next.batches = next.batches.slice(-500);
     }
   }
   addTask(data) {
@@ -285,6 +292,9 @@ class Store {
   // Read-only snapshot for API list routes; avoids cloning every stored task
   // on each polling request.
   tasks() { return this.state.tasks; }
+  chatHistory(options) { return history.chatHistory(this.root, this.state, options); }
+  archivedTask(id) { return history.archivedTask(this.root, this.state, id); }
+  lastChatWithURL(accountId) { return history.lastChatWithURL(this.root, this.state, accountId); }
   assignRoles() {
     const next = this.get(); let assigned = 0;
     for (const [index, account] of next.accounts.entries()) {
@@ -295,14 +305,40 @@ class Store {
     this.commit(next); return { assigned, preserved: next.accounts.length - assigned };
   }
   planTasks(data, options) { return planTasks(this.get(), normalizedJobs(data), options); }
-  addTaskBatch(data, trustedClaimController = null, trustedAssignment = null) {
-    const jobs = normalizedJobs(data), fingerprint = requestFingerprint(jobs);
+  saveChatRoom(input) {
+    const next = this.get();
+    const room = saveRoom(next, input);
+    this.commit(next);
+    return structuredClone(room);
+  }
+  deleteChatRoom(id) {
+    const next = this.get();
+    const room = findRoom(next, id);
+    next.chatRooms = next.chatRooms.filter(r => r.id !== id);
+    this.commit(next);
+    return room;
+  }
+  sendChatRound(input) {
+    const { batch, metadata } = prepareRound(this.state, input);
+    metadata.chatRecipients = batch.tasks.map(t => t.accountId);
+    return this.addTaskBatch(batch, null, null, metadata);
+  }
+  addTaskBatch(data, trustedClaimController = null, trustedAssignment = null, trustedChat = null) {
+    const jobs = normalizedJobs(data);
+    // Renaming a room must not turn a retry into a second delivery. Bind the
+    // receipt to the room UUID, recipient UUIDs and exact normalized message.
+    const fingerprint = requestFingerprint(trustedChat
+      ? { roomId: trustedChat.chatRoomId, recipients: jobs.map(j => j.accountId), prompt: jobs[0].prompt }
+      : jobs);
     const requestId = text(data.requestId || randomUUID(), 100, '批次请求 ID'); if (!requestId) throw new Error('请提供批次请求 ID');
-    const existing = (this.state.batches || []).find(b => b.requestId === requestId);
+    const existing = (this.state.batches || []).find(b => b.requestId === requestId) ||
+      ((trustedChat || requestId.startsWith('chat-') || jobs.some(history.isChat)) &&
+       history.archivedReceipt(this.root, this.state, requestId));
     if (existing) {
       if (existing.fingerprint !== fingerprint) throw new Error('该请求 ID 已用于其他内容，请为新任务使用新请求 ID');
       return { batchId: existing.id, requestId, alreadyCreated: true, taskIds: existing.taskIds, tasks: this.get().tasks.filter(t => existing.taskIds.includes(t.id)) };
     }
+    if (trustedChat) checkDelivery(this.state, trustedChat, jobs);
     const next = this.get();
     this.pruneFinished(next);
     if (next.tasks.length + jobs.length > 1000) throw new Error('任务记录已达上限，请先归档历史任务');
@@ -314,6 +350,7 @@ class Store {
       batchId,
       ...(trustedClaimController ? { claimController: trustedClaimController } : {}),
       ...(trustedAssignment ? { claimAssignment: trustedAssignment } : {}),
+      ...(trustedChat ? { ...trustedChat, chatMemberName: this.account(a.accountId).name } : {}),
       accountId: a.accountId,
       title: a.job.title,
       prompt: a.job.prompt,
@@ -342,12 +379,21 @@ class Store {
     }));
     next.tasks.push(...tasks); next.batches ||= [];
     next.batches.push({ id: batchId, requestId, fingerprint, taskIds: tasks.map(t => t.id), createdAt: now });
-    if (next.batches.length > 500) next.batches = next.batches.slice(-500);
+    if (next.batches.length > 500) {
+      // A long-running chat must not lose its receipt before archival.
+      const active = new Set(next.tasks.filter(history.isChat).map(t => t.batchId));
+      next.batches = next.batches.filter((b, i) => i >= next.batches.length - 500 || active.has(b.id));
+    }
     this.commit(next);
     return { batchId, requestId, alreadyCreated: false, taskIds: tasks.map(t => t.id), tasks };
   }
   updateTask(id, changes) {
-    this.task(id); const next = this.get(); const task = next.tasks.find(t => t.id === id); Object.assign(task, changes, { updatedAt: new Date().toISOString() }); this.commit(next); return task;
+    // The scheduler updates one job at a time; avoid deep-cloning unrelated
+    // replies and account metadata on every progress tick.
+    const old = this.task(id);
+    const task = { ...old, ...changes, updatedAt: new Date().toISOString() };
+    this.commit({ ...this.state, tasks: this.state.tasks.map(t => t === old ? task : t) });
+    return task;
   }
   clearTasks(data = {}) {
     const allowed = ['completed', 'cancelled', 'failed'];
@@ -386,7 +432,7 @@ class Store {
     }
     if (action === 'retry') {
       if (!['needs_attention', 'failed', 'ready'].includes(task.status)) throw new Error('该状态不能重试，已提交任务请新建');
-      return this.updateTask(id, { status: 'pending', errorCode: null, retryCount: (task.retryCount || 0) + 1, scheduledAt: new Date().toISOString(), message: '等待重试' });
+      return this.updateTask(id, { status: 'pending', ...(isNotice(task) ? {noticeWait:null} : {}), errorCode: null, retryCount: (task.retryCount || 0) + 1, scheduledAt: new Date().toISOString(), message: '等待重试' });
     }
     if (action === 'complete') {
       if (!['submitted', 'ready', 'needs_attention'].includes(task.status)) throw new Error('请先执行或处理任务再标记完成');

@@ -33,6 +33,60 @@ const {
 const { readAccountQuota } = require('./quota-adapter');
 const { createMuse2ApiCompat } = require('./muse2api-compat');
 const { inspectMuseSessionCookies } = require('./session-check');
+const { createLoginMonitor } = require('./login-monitor');
+let loginMonitor, statusTimer;
+// Only inspect an already loaded, same-origin account page. Return one bit,
+// never the form contents. A blank/loading page does not indicate a logout.
+async function checkLoginScreen(id) {
+  const view = views.get(id), page = view?.webContents;
+  if (!loginMonitor || !page || page.isDestroyed() || page.isLoading() || view.loadError || quitting) return;
+  const url = page.getURL(), account = store.account(id);
+  if (!account.confirmed || !isMuse(url) || !address(url,store.platform(account.platformId).url)) return;
+  const login = await bounded(page.executeJavaScript(`(() => {
+    const visible = selector => [...document.querySelectorAll(selector)].some(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+    if (visible('textarea, [contenteditable="true"], [role="log"]')) return false;
+    const form = visible('form input[type="email"],form input[autocomplete="username"],form input[type="tel"],form input[type="password"]');
+    return form && [...document.querySelectorAll('h1,h2,form button,[role="heading"]')].some(el =>
+      el.getClientRects().length && /^(?:登录或创建账户|登录|登入|登录 Muse|Sign in to Muse|Log in or sign up|Log in|Sign in)$/i.test(el.innerText.trim()));
+  })()`), 1800, '网页状态待核验');
+  if (login && !quitting && views.get(id) === view && !page.isDestroyed() && !page.isLoading() && page.getURL() === url)
+    loginMonitor.observe(id,'expired');
+}
+function startLoginMonitor() {
+  loginMonitor = createLoginMonitor({
+    getAccounts: () => store.get().accounts.filter(a => !deletingAccounts.has(a.id) && isMuse(store.platform(a.platformId).url)),
+    async readLocal(id) {
+      const rec = sessions.get(id);
+      if (!rec || rec.deleted || quitting) return null;
+      await rec.ready;
+      await checkLoginScreen(id).catch(() => {});
+      return inspectMuseSessionCookies(await rec.ses.cookies.get({}));
+    },
+    onChange(changes) {
+      if (quitting) return;
+      const expired = changes.filter(x => x.previous && x.previous !== x.state && x.state === 'expired');
+      if (expired.length) {
+        const names = store.get().accounts.filter(a => expired.some(e => e.id === a.id)).map(a => a.name);
+        if (names.length) notice(names.join('、') + ' 的登录已失效，请打开账号重新登录');
+      }
+      if (!statusTimer) statusTimer = setTimeout(() => {
+        statusTimer = null;
+        if (!quitting) broadcast();
+      }, 250);
+    }
+  });
+  void loginMonitor.start();
+}
+function chatAccount(id) {
+  const a = store.account(id);
+  if (a.platformId !== 'muse' || !isMuse(store.platform(a.platformId).url)) throw Error('只支持本机 Muse 账号');
+  if (!a.confirmed || a.healthStatus === 'auth_expired' || loginMonitor?.snapshot(id)?.state === 'expired')
+    throw Error('请先打开「' + a.name + '」确认登录');
+  if (a.healthStatus === 'restricted' || normalizeProfile(a.profile).enabled === false)
+    throw Error('「' + a.name + '」已受限或暂停，请先检查账号');
+  return a;
+}
+
 const { tryAutoApprove } = require('./auto-approve');
 const { createClaims, controllerJob, SOURCE } = require('../relay/managed-claims');
 const { NAME, UUID } = require('../relay/claim-notice');
@@ -41,13 +95,18 @@ const {createGitWatcher}=require('../relay/git-watcher');
 const {createElectronGithubFetch}=require('../relay/github-transport');
 const {isNotice,normalized,address,explicitFailure,provisional,independentlyReloaded,verified,noticeDeliveryState}=require('./claim-proof');
 const proofTriedAt=new Map();
-const {nativeNoticeEnter,diagnoseComposer}=require('./native-notice-enter');
+const {unattempted,deferNotice,skipNotice}=require('./notice-queue');
+const {nativeNoticeEnter,diagnoseComposer,probeComposer}=require('./native-notice-enter');
 const {createGithubTokenVault}=require('./github-token-vault');
 const {createTeamBoard}=require('../relay/team-board');
-let claims, issueWatcher, issueTimer, gitWatcher, githubTokenVault, teamBoard;
+const {createTeamMessages}=require('../relay/team-messages');
+const {networkBook,networkURL,NETWORK_HOME}=require('./network-center');
+const {createDirectBridge}=require('./direct-bridge');
+let claims, issueWatcher, issueTimer, gitWatcher, githubTokenVault, teamBoard, teamMessages, resetTeamMessages;
 const claimResuming = new Set();
-const claimLabels = {'confirming-delivery':'已尝试按回车，等待网页确认消息','queued':'通知已排队，等待接单',claimed:'GitHub 已确认领单','not-pending':'任务当前不待领','delivery-blocked':'通知遇到阻塞','sent-awaiting-claim':'已发送，待领单','replied-awaiting-claim':'已回复，尚无 GitHub 领单回执','not-queued':'未发送','submission-uncertain':'投递结果不明，未自动重发','already-queued-or-uncertain':'已存在投递记录','manager-record-unavailable':'原通知记录不在任务列表，未自动重发'};
-const { evaluateAccountQuota, isAccountCoolingDown } = require('./dispatch');
+const claimLabels = {'waiting-ready':'等待页面或会话就绪','confirming-delivery':'已尝试按回车，等待网页确认消息','queued':'通知已排队，等待接单',claimed:'GitHub 已确认领单','not-pending':'任务当前不待领','delivery-blocked':'通知遇到阻塞','sent-awaiting-claim':'已发送，待领单','replied-awaiting-claim':'已回复，尚无 GitHub 领单回执','not-queued':'未发送','submission-uncertain':'投递结果不明，未自动重发','already-queued-or-uncertain':'已存在投递记录','manager-record-unavailable':'原通知记录不在任务列表，未自动重发'};
+claimLabels['network-routed']='已指定 Muse 互联，跳过网页通知，未核实领单';
+const { evaluateAccountQuota, isAccountCoolingDown, datedQuotaPlatforms } = require('./dispatch');
 
 const testing = !app.isPackaged && Boolean(process.env.MUSE_TEST_DATA);
 app.setPath('userData', testing ? path.resolve(process.env.MUSE_TEST_DATA) : path.join(app.getPath('appData'), 'Muse-AI-Manager'));
@@ -62,10 +121,12 @@ const stoppingAccounts = new Set();
 const deletingAccounts = new Set();
 const mediaProgress = new Map();
 const quotaChecks = new Map();
+const activeQuotaReads = new Map();
+const maxQuotaReads = 2;
 let win, store, activeId = null, overlay = false, quitting = false, queue = Promise.resolve();
 let lastState;
 let api, compatHandler, secrets, taskTimer, responseTimer, workerBusy = false, runningAccountId = null, workerPromise;
-let monitoring = false;
+const monitoring = new Set();
 let websiteViewport = { width: 1440, height: 920 };
 const responseProgress = new Map();
 const lastAutoApprove = new Map();
@@ -95,12 +156,12 @@ function closeExecution(id) {
 function notice(message) {
   if (win && !win.isDestroyed()) win.webContents.send('muse:notice', message);
 }
-function publicAccounts() {
-  const data = store.get();
+function publicAccounts(data = store.get()) {
   const nowMs = Date.now();
+  const datedPlatforms = datedQuotaPlatforms(data.accounts);
   return data.accounts.map(a => {
     const load = workload(data.tasks, a.id), profile = normalizeProfile(a.profile), wc = views.get(a.id)?.webContents;
-    const quotaEval = evaluateAccountQuota(a);
+    const quotaEval = evaluateAccountQuota(a,nowMs,datedPlatforms.has(a.platformId));
     const cooldown = isAccountCoolingDown(a, nowMs);
     const isRestricted = a.healthStatus === 'restricted';
     let website = null;
@@ -121,7 +182,7 @@ function publicAccounts() {
                 : load.blocked
                   ? '可排队，先处理现有任务'
                   : (quotaEval.label ? `可分配 · ${quotaEval.label}` : '可分配');
-    return { ...a, profile, workload: load, quotaEval, cooldown, availability: { canAssign, reason }, website, verificationConfigured: secrets.has(a.id) };
+    return { ...a, loginMonitor: loginMonitor?.snapshot(a.id) || null, profile, workload: load, quotaEval, cooldown, availability: { canAssign, reason }, website, verificationConfigured: secrets.has(a.id) };
   });
 }
 function accountContext(id) {
@@ -141,7 +202,7 @@ function state() {
   const data = store.get();
   return {
     ...data,
-    accounts: publicAccounts(),
+    accounts: publicAccounts(data),
     dataPath: root,
     mediaPath: mediaDir,
     backupPath: path.join(path.dirname(root), path.basename(root) + '-Backups'),
@@ -225,12 +286,34 @@ function recordFor(id) {
     }
     rec.restored = true;
   })();
-  ses.cookies.on('changed', () => {
+  ses.cookies.on('changed', (_event,cookie,_cause,removed) => {
     if (!rec.restored || rec.deleted || quitting) return;
+    if (!removed && cookie?.name==='hatch_sess' && /(^|\.)muse\.ai$/i.test(cookie.domain) &&
+        loginMonitor?.snapshot(id)?.state==='expired' && !rec.verifying) rec.recheckLogin=true;
     clearTimeout(rec.timer);
     rec.timer = setTimeout(() => saveAccount(id).catch(err => notice(err.message)), 1000);
   });
   return rec;
+}
+// A replaced session after a failed check is a signal to revalidate once.
+// Never consider a local cookie, stale quota or network error a positive check.
+function revalidateLogin(id) {
+  const rec=sessions.get(id);
+  if (!rec || rec.deleted || rec.verifying || quitting || deletingAccounts.has(id)) return;
+  clearTimeout(rec.verifyTimer);
+  rec.verifyTimer=setTimeout(async()=>{
+    if (rec.deleted || quitting || deletingAccounts.has(id) || sessions.get(id)!==rec || rec.verifying || loginMonitor?.snapshot(id)?.state==='verified') return;
+    rec.verifying=true;
+    try {
+      const account=store.account(id);
+      if (!account.confirmed || account.platformId!=='muse') return;
+      const result=await checkAccountQuota(id,{force:true});
+      if (result.cached && !quitting) notice(account.name+' 正在执行任务，结束后可在「待我处理」重新验证');
+    } catch {
+      if (!quitting && !rec.deleted) notice('登录尚未核实，已保留上次额度。请稍后在「待我处理」重新验证');
+    } finally { rec.verifying=false; }
+  },1200);
+  rec.verifyTimer.unref();
 }
 function syncSessionStatus(id, cookies) {
   const account = store?.get().accounts.find(a => a.id === id);
@@ -249,6 +332,12 @@ function syncSessionStatus(id, cookies) {
   }
   const changed = Object.keys(patch).length > 0;
   if (changed) store.update(id, patch);
+  const rec=sessions.get(id);
+  const recheck=rec?.recheckLogin || account.healthStatus==='auth_expired' ||
+    (!account.confirmed && loginMonitor?.snapshot(id)?.state==='expired');
+  if (rec && info.loggedIn) rec.recheckLogin=false;
+  loginMonitor?.local(id, info);
+  if (recheck && info.loggedIn) revalidateLogin(id);
   return { id, name: account.name, loggedIn: info.loggedIn, expired: info.expired, expiresAt: info.expiresAt, changed };
 }
 
@@ -278,6 +367,7 @@ function applyAccountHealth(id, code, message = '') {
   } else if (code === 'AUTH_REQUIRED') {
     patch.confirmed = false;
     patch.healthStatus = 'auth_expired';
+    loginMonitor?.observe(id, 'expired');
   } else {
     patch.healthStatus = 'cooldown';
   }
@@ -348,7 +438,7 @@ function tryFailoverTask(task, code, message = '', { skipCooldown = false } = {}
 }
 
 async function maybeAutoApprove(task, contents, platform) {
-  if (task.source === SOURCE || task.source === 'github-claim-notice' || store.get().automation?.autoApprove === false) return;
+  if (task.source === SOURCE || task.source === 'github-claim-notice' || task.source==='manager-chat' || store.get().automation?.autoApprove === false) return;
   if (!isMuse(platform?.url || '')) return;
   const now = Date.now();
   if (now - (lastAutoApprove.get(task.accountId) || 0) < 2500) return;
@@ -486,6 +576,12 @@ async function ensureView(id) {
   view.setBackgroundColor('#171a1d');
   views.set(id, view); win.contentView.addChildView(view);
   configureContents(view.webContents, id);
+  view.webContents.on('did-stop-loading', () => {
+    const timer = setTimeout(() => {
+      if (views.get(id) === view) checkLoginScreen(id).catch(() => {});
+    }, 1800);
+    timer.unref();
+  });
   view.webContents.on('did-start-loading', () => { view.loadError = null; bounds(); pageInfo(id); });
   for (const event of ['did-stop-loading', 'did-navigate', 'did-navigate-in-page']) view.webContents.on(event, () => pageInfo(id));
   view.webContents.on('did-fail-load', (_event, code, description, _url, mainFrame) => {
@@ -528,7 +624,7 @@ async function executionContents(id, expectedTask) {
   const trackUrl = url => {
     try {
       const task = store.get().tasks.find(t => t.accountId === id && ['running', 'waiting_response'].includes(t.status) && t.execution?.stage !== 'not_sent');
-      if (task && !isNotice(task) && new URL(url).origin === new URL(platform.url).origin && task.execution?.conversationURL !== url) {
+      if (task && !isNotice(task) && !task.execution?.chatProof && new URL(url).origin === new URL(platform.url).origin && task.execution?.conversationURL !== url) {
         store.updateTask(task.id, { execution: { ...task.execution, conversationURL: url } });
       }
     } catch {}
@@ -586,7 +682,7 @@ async function select(id) {
     if (draft) {
       const platform = store.platform(store.account(id).platformId);
       const result = await prepareTask(view.webContents, { ...draft, mode: 'prepare', restoreOnly: true }, platform.adapter);
-      if (result.status !== 'ready') notice('已保存任务草稿，但网页未就绪。请在任务队列处理该任务。');
+      if (result.status !== 'ready') notice('已保存任务草稿，但网页未就绪。请在「更多工具 → 执行记录」处理。');
     }
   }
 }
@@ -600,6 +696,7 @@ async function removeAccount(id, { stopTasks = false } = {}) {
   if (hasActive && !stopTasks) throw new Error('该账号正在执行任务，请等任务结束后删除（或先停止任务）');
   const rec = recordFor(id);
   deletingAccounts.add(id);
+  activeQuotaReads.get(id)?.abort();
   try {
     for (const task of store.get().tasks.filter(t => t.accountId === id && !['completed', 'submitted', 'cancelled'].includes(t.status))) {
       store.updateTask(task.id, { status: 'cancelled', message: '账号已删除' });
@@ -784,38 +881,104 @@ async function keepaliveAccount(id) {
   return { accountId: id, savedAt: store.account(id).savedAt };
 }
 
-async function checkAccountQuota(accountId, { force = false, background = false } = {}) {
-  const data = store.get();
-  const busySet = new Set(data.tasks.filter(t => BLOCKING_STATUSES.has(t.status)).map(t => t.accountId));
-  let targetId = accountId;
-  if (!targetId) {
-    const candidates = data.accounts
-      .filter(a => a.confirmed && normalizeProfile(a.profile).enabled && !busySet.has(a.id))
-      .sort((a, b) => String(a.quota?.checked_at || '').localeCompare(String(b.quota?.checked_at || '')));
-    targetId = candidates[0]?.id || data.accounts.find(a => a.confirmed && normalizeProfile(a.profile).enabled)?.id;
-    if (!targetId) throw new Error('没有可用的已登录账号来查询额度');
+// A task holding a draft or waiting for manual review must still block
+// dispatch, but it need not prevent a separate read of the settings page.
+function quotaBusy(id, tasks) {
+  return runningAccountId === id || stoppingAccounts.has(id) ||
+    tasks.some(t => t.accountId === id && (t.status === 'running' || t.status === 'waiting_response'));
+}
+
+async function readQuotaPage(account, cached, signal) {
+  const rec = recordFor(account.id);
+  await abortable(rec.ready, signal);
+  checkStopped(signal);
+  const url = store.platform(account.platformId).url;
+  const probe = new BrowserWindow({show:false, width:1440, height:920, webPreferences:remotePreferences(rec.ses)});
+  const contents = probe.webContents;
+  const destroy = () => { if (!probe.isDestroyed()) probe.destroy(); };
+  signal.addEventListener('abort', destroy, {once:true});
+  try {
+    contents.setWindowOpenHandler(() => ({action:'deny'}));
+    const guard = (event, target) => {
+      if (!address(typeof target === 'string' ? target : target?.url, url)) event.preventDefault();
+    };
+    contents.on('will-navigate', guard);
+    contents.on('will-redirect', guard);
+    // Do not reuse an execution tab. It may be days old, open on an error
+    // page or holding a draft. A temporary page shares the original session.
+    await abortable(new Promise((resolve, reject) => {
+      const failed = () => reject(Error('额度页面加载失败，请检查网络和登录状态'));
+      contents.on('did-fail-load', (_event, _code, _detail, _url, mainFrame) => {
+        if (mainFrame) failed();
+      });
+      contents.once('dom-ready', resolve);
+      contents.loadURL(url).catch(failed);
+    }), signal);
+    if (!address(contents.getURL(), url)) throw Error('额度页面已跳转，请检查登录状态');
+    return await readAccountQuota(contents, {
+      signal, expectExtra: Boolean(cached?.extra_left && cached.extra_expires !== 'expired')
+    });
+  } finally {
+    signal.removeEventListener('abort',destroy);
+    destroy();
   }
-  const account = store.account(targetId);
+}
+
+async function refreshAccountQuota(id) {
+  // Limit all callers together, including IPC, local API and account roles.
+  while (activeQuotaReads.size >= maxQuotaReads) {
+    await Promise.race([...activeQuotaReads.keys()].map(key => quotaChecks.get(key).catch(() => {})));
+  }
+  if (quitting || deletingAccounts.has(id)) throw Error('已取消额度查询');
+  const account = store.account(id);
   const cached = account.quota;
-  if (!force && cached?.found && cached.checked_at && (Date.now() - Date.parse(cached.checked_at)) < 60_000) {
-    return { ...cached, account_id: targetId, account_name: account.name, cached: true };
+  if (quotaBusy(id,store.get().tasks)) {
+    const busyReason = '任务正在执行或等待回复，暂未刷新';
+    if (!cached?.found) throw Error(busyReason);
+    return { ...cached, account_id:id, account_name:account.name, cached:true, busy:true, busyReason };
   }
-  const worker=executionWindows.get(targetId);
-  if (busySet.has(targetId) || runningAccountId === targetId || (background && worker && !worker.isDestroyed() && worker.isVisible())) {
-    if (cached?.found) return { ...cached, account_id: targetId, account_name: account.name, cached: true, busy: true };
-    throw new Error(`账号“${account.name}”正在执行任务，请等待任务完成后再查额度`);
-  }
-  if (quotaChecks.has(targetId)) return quotaChecks.get(targetId);
-  const pending = (async () => {
-    const contents = await executionContents(targetId);
-    if (background && executionWindows.get(targetId)?.isVisible()) throw Error('执行窗口正在使用，已跳过本次额度查询');
-    const parsed = await readAccountQuota(contents,{signal:AbortSignal.timeout(25000)});
-    store.update(targetId, { quota: parsed });
+  const controller = new AbortController();
+  activeQuotaReads.set(id,controller);
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(40000)]);
+  try {
+    const parsed = await readQuotaPage(account, cached, signal);
+    checkStopped(signal);
+    if (quitting || deletingAccounts.has(id)) throw Error('已取消额度查询');
+    const current=store.account(id);
+    const verified=Boolean(parsed.found && isMuse(store.platform(current.platformId).url));
+    const restored=verified && current.healthStatus==='auth_expired';
+    store.update(id, {quota:parsed,...(restored?{confirmed:true,healthStatus:'ok',cooldownUntil:null,cooldownReason:''}:{})});
+    if (verified) loginMonitor?.observe(id, 'verified');
     broadcast();
-    return { ...parsed, account_id: targetId, account_name: account.name, cached: false };
-  })();
-  quotaChecks.set(targetId, pending);
-  try { return await pending; } finally { quotaChecks.delete(targetId); }
+    return {...parsed, account_id:id, account_name:account.name, cached:false};
+  } catch (err) {
+    if (controller.signal.aborted) throw Error('已取消额度查询');
+    if (isMuse(store.platform(account.platformId).url)) loginMonitor?.observe(id, 'unknown');
+    if (signal.aborted) throw Error('读取额度超时，请检查网络和登录状态');
+    throw err;
+  } finally {
+    activeQuotaReads.delete(id);
+  }
+}
+
+async function checkAccountQuota(accountId, { force = false } = {}) {
+  const data = store.get();
+  let id = accountId;
+  if (!id) {
+    const candidates = data.accounts.filter(a => a.confirmed && normalizeProfile(a.profile).enabled)
+      .sort((a,b) => String(a.quota?.checked_at || '').localeCompare(String(b.quota?.checked_at || '')));
+    id = (candidates.find(a => !quotaBusy(a.id,data.tasks)) || candidates[0])?.id;
+    if (!id) throw Error('没有可用的已登录账号来查询额度');
+  }
+  if (quotaChecks.has(id)) return quotaChecks.get(id);
+  const account = store.account(id);
+  const cached = account.quota;
+  if (!force && cached?.found && Date.now() - Date.parse(cached.checked_at) < 60000) {
+    return {...cached, account_id:id, account_name:account.name, cached:true};
+  }
+  const pending = refreshAccountQuota(id);
+  quotaChecks.set(id,pending);
+  try { return await pending; } finally { quotaChecks.delete(id); }
 }
 
 async function openStudio() {
@@ -975,7 +1138,7 @@ async function pumpTasks() {
   const accountMap = new Map(data.accounts.map(a => [a.id, a]));
   const task = data.tasks.filter(t => {
     const acc = accountMap.get(t.accountId);
-    return acc && t.status === 'pending' && !quotaChecks.has(t.accountId) && !blocked.has(t.accountId) && !stoppingAccounts.has(t.accountId) && !deletingAccounts.has(t.accountId) && normalizeProfile(acc.profile).enabled && new Date(t.scheduledAt).getTime() <= Date.now();
+    return acc && t.status === 'pending' && !activeQuotaReads.has(t.accountId) && !blocked.has(t.accountId) && !stoppingAccounts.has(t.accountId) && !deletingAccounts.has(t.accountId) && normalizeProfile(acc.profile).enabled && new Date(t.scheduledAt).getTime() <= Date.now();
   }).sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))[0];
   if (!task) return;
   workerBusy = true; runningAccountId = task.accountId;
@@ -993,6 +1156,22 @@ async function pumpTasks() {
       if (task.mode !== 'prepare' && !store.get().automation.allowSubmit) {
         store.updateTask(task.id, { status: 'needs_attention', message: '自动提交尚未开启。请在设置中开启，或使用准备模式。' }); broadcast(); return;
       }
+      const noticeJob=isNotice(task);
+      const localChat = task.source === 'manager-chat';
+      if (localChat) chatAccount(account.id);
+      const defer=(kind,reason,retryAfter=0)=>{
+        live();
+        const patch=deferNotice(store.task(task.id),kind,reason,Date.now(),retryAfter);
+        if(!patch)throw Error('无法确认提醒未发出，已停止自动等待');
+        store.updateTask(task.id,patch);
+        broadcast();
+      };
+      if(noticeJob&&!unattempted(store.task(task.id))){
+        store.updateTask(task.id,{status:'needs_attention',message:'已有草稿或发送记录，未自动重发，请核对原会话。'});
+        broadcast();return;
+      }
+      if(noticeJob&&task.noticeWait&&Date.now()-task.noticeWait.since>=600000)
+        return defer('loading','已超过本轮提醒等待时间');
       if (task.mode === 'execute') {
         const manual = views.get(account.id)?.webContents;
         if (manual && !manual.isDestroyed() && !manual.isLoading()) {
@@ -1007,17 +1186,110 @@ async function pumpTasks() {
         ? await wait(executionContents(account.id, { id: task.id, status: 'running' }))
         : (await wait(ensureView(account.id))).webContents;
       live();
+      let chatTarget;
       const isMediaTask = task.kind === 'video' || task.kind === 'image';
       if (task.mode === 'execute') {
-        if (task.conversationMode === 'new' && !contents.isLoading() && contents.getURL() !== platform.url) {
+        if (localChat) {
+          // The worker is shared by this account's jobs. Never continue a
+          // private chat inside a different room's last thread.
+          const previous = task.chatRoomId ? null : store.lastChatWithURL(account.id);
+          const home = new URL(platform.url).href;
+          const target = chatTarget = (!task.chatRoomId && task.conversationMode !== 'new' && address(previous?.execution.conversationURL, home)) || home;
+          const deadline = Date.now() + 18000;
+          while (contents.isLoading() && Date.now() < deadline) {
+            await wait(new Promise(r => setTimeout(r, 180))); live();
+          }
+          if (contents.isLoading()) throw Error('Muse 网页仍在加载，未发送');
+          if (contents.getURL() !== target) {
+            const prior = await wait(bounded(responseSnapshot(contents,platform.adapter),5000,'执行窗口未响应，未发送'));
+            live();
+            if (prior.busy || prior.draftPresent || executionWindows.get(account.id)?.isVisible())
+              throw Error('原会话正在使用或有草稿，请核对执行窗口，消息未发送');
+            if (prior.blocker?.code === 'AUTH_REQUIRED') {
+              applyAccountHealth(account.id, 'AUTH_REQUIRED', prior.blocker.message);
+              throw Error(prior.blocker.message);
+            }
+            await wait(bounded(contents.loadURL(target), 20000, '无法打开指定会话，未发送')); live();
+          }
+          if (!address(contents.getURL(), home) || contents.getURL() !== target)
+            throw Error('原对话已变化，未发送，请先核对网页');
+        } else if (task.conversationMode === 'new' && !contents.isLoading() && contents.getURL() !== platform.url) {
+          if (noticeJob && task.noticeWait && executionWindows.get(account.id)?.isVisible())
+            throw Error('等待期间会话已变化，未输入或发送');
+          if (noticeJob) {
+            const prior=await wait(bounded(responseSnapshot(contents,platform.adapter,{notice:true}),5000,'未读到原会话'));
+            live();
+            if(prior.draftPresent||prior.blocker)throw Error(prior.blocker?.message||'原会话有草稿，已保留，未发送');
+            if(prior.busy)return defer('busy',prior.busyReason||'会话正在生成回答');
+          }
           await wait(bounded(contents.loadURL(platform.url), 20000, '新对话页面未加载完成，未发送任务')); live();
         }
-        const loadDeadline = Date.now() + 15000;
+        const loadDeadline = Date.now() + (noticeJob ? 2500 : 15000);
         while (!contents.isDestroyed() && contents.isLoading() && Date.now() < loadDeadline && !quitting) {
           live(); await wait(new Promise(r => setTimeout(r, 200)));
         }
         if (quitting) return;
-        const baseline = await wait(bounded(responseSnapshot(contents, platform.adapter), 6000, '网页未响应，未发送任务')); live();
+        let baseline;
+        if(noticeJob){
+          // Inspect the existing background worker without focusing or typing.
+          // If the cold page needs longer, yield the scheduler to other accounts.
+          if(contents.isLoading())return defer('loading','正在唤醒 Muse，等待网页加载');
+          const prompt=wirePrompt(task,{natural});
+          const input={origin:new URL(platform.url).origin,prompt,composerSelector:platform.adapter?.composerSelector};
+          const inspect=async()=>{
+            const snapshot=await wait(bounded(responseSnapshot(contents,platform.adapter,{notice:true}),5000,'会话未响应'));
+            live();
+            if(snapshot.blocker)return {snapshot};
+            if(snapshot.messages.some(m=>m.role==='user'&&normalized(m.text)===normalized(prompt)))
+              return {stop:'当前会话已有相同通知，请核对原消息'};
+            if(snapshot.busy)return {defer:'busy',message:snapshot.busyReason||'会话正在生成回答'};
+            const p=await wait(bounded(probeComposer(contents,input),5000,'输入框未响应'));
+            live();
+            if(!p.ok){
+              if(['CHAT_LOADING','COMPOSER_MISSING','COMPOSER_LOCKED'].includes(p.code))
+                return {defer:'loading',message:p.message};
+              return {stop:p.message};
+            }
+            if(snapshot.url!==p.url)return {stop:'会话地址已改变'};
+            return {snapshot};
+          };
+          for(let pass=0;pass<2;pass++){
+            if(pass)await wait(new Promise(r=>setTimeout(r,500)));
+            let probe;
+            try{probe=await inspect();}
+            catch(e){
+              live();
+              if(contents.isLoading()||/未响应|Execution context was destroyed/.test(e.message))
+                return defer('loading','正在恢复 Muse 页面');
+              throw e;
+            }
+            if(probe.defer)return defer(probe.defer,probe.message);
+            if(probe.stop||baseline&&baseline.url!==probe.snapshot.url){
+              store.updateTask(task.id,{status:'needs_attention',execution:{stage:'not_sent'},message:(probe.stop||'会话已变化')+'，未发送'});
+              broadcast();return;
+            }
+            baseline=probe.snapshot;
+            if(baseline.blocker)break;
+          }
+          if(!baseline.blocker&&task.claimAssignment){
+            let outcome;
+            try{outcome=await wait(claims.checkNotice(task));}
+            catch(err){
+              live();
+              if(err.transient)return defer('github','GitHub 暂时无法核对任务',err.delay||0);
+              store.updateTask(task.id,{status:'needs_attention',errorCode:'CLAIM_CHECK',execution:{stage:'not_sent'},message:err.message+'，未发送提醒'});
+              broadcast();return;
+            }
+            live();
+            if(outcome.state!=='pending'){
+              const patch=skipNotice(store.task(task.id),outcome);
+              if(!patch)throw Error('无法确认本次派单，未发送');
+              store.updateTask(task.id,patch);broadcast();return;
+            }
+          }
+        }else{
+          baseline=await wait(bounded(responseSnapshot(contents,platform.adapter),6000,'网页未响应，未发送任务'));live();
+        }
         if (baseline.blocker || baseline.busy) {
           const code = baseline.blocker?.code || 'ACCOUNT_BUSY';
           const msg = baseline.blocker?.message || '该账号正在生成其他回答，尚未发送本次任务。';
@@ -1029,6 +1301,17 @@ async function pumpTasks() {
             message: msg
           });
           broadcast(); return;
+        }
+        if (localChat) {
+          chatAccount(account.id);
+          if (baseline.url!==contents.getURL() || baseline.url!==chatTarget) throw Error('会话地址已变化，未发送');
+          if (task.chatRoomId && baseline.messages.length) {
+            store.updateTask(task.id,{status:'needs_attention',execution:{stage:'not_sent'},errorCode:'CHAT_NOT_EMPTY',
+              message:'群聊入口恢复了旧消息。请在该账号的执行窗口切换到空白新会话，再手动重试。本轮未发送。'});
+            broadcast(); return;
+          }
+          if (!address(contents.getURL(), platform.url) || !store.get().automation.allowSubmit)
+            throw Error('网页或发送授权发生变化，未发送');
         }
         let baselineMediaSources = [];
         let baselineAgentCount = 0;
@@ -1043,7 +1326,7 @@ async function pumpTasks() {
         store.updateTask(task.id, {
           ...(isMediaTask ? { progress: 15 } : {}),
           execution: {
-            stage: 'sending',
+            stage: noticeJob ? 'not_sent' : 'sending',
             promptStyle: (natural || isMediaTask) ? 'natural' : 'marked',
             sentPrompt: wirePrompt(task, { natural }),
             baselineIds: baseline.messages.map(m => m.id),
@@ -1059,12 +1342,13 @@ async function pumpTasks() {
         if(account.platformId!=='muse'||!isMuse(platform.url))return {status:'needs_attention',message:'GitHub 派单回车发送仅支持 Muse 的已授权执行窗口'};
         const worker=executionWindows.get(account.id);
         const prior=BrowserWindow.getFocusedWindow();
+        const alreadyVisible=worker?.isVisible();
         let lostFocus=false;
         const interrupted=()=>{lostFocus=true;};
         const correctWindow=()=>Boolean(!lostFocus&&!quitting&&taskIsLive(task.id,'running')&&worker&&!worker.isDestroyed()&&!contents.isDestroyed()&&
           executionWindows.get(account.id)===worker&&worker.museWorkerAccount===account.id&&worker.webContents===contents&&address(contents.getURL(),platform.url));
         try{
-          return await nativeNoticeEnter(contents,{...input,origin:new URL(platform.url).origin},{
+          const outcome=await nativeNoticeEnter(contents,{...input,origin:new URL(platform.url).origin},{
             signal:run.controller.signal,
             ensureFocus:async()=>{
               if(!correctWindow())return false;
@@ -1083,15 +1367,25 @@ async function pumpTasks() {
             beforeDraft:async()=>{
               // The initial snapshot may have been taken before the visible
               // worker finished restoring its conversation. Recheck it now.
-              const fresh=await wait(bounded(responseSnapshot(contents,platform.adapter),5000,'未读到会话记录'));
+              const fresh=await wait(bounded(responseSnapshot(contents,platform.adapter,{notice:true}),5000,'未读到会话记录'));
               live();
               if(!correctWindow())return '执行窗口已经变化';
-              if(fresh.blocker||fresh.busy)return fresh.blocker?.message||'会话正在生成其他回答';
+              if(fresh.blocker)return fresh.blocker.message;
+              if(fresh.busy)return {defer:'busy',message:fresh.busyReason||'会话正在生成其他回答'};
+              if(fresh.url!==store.task(task.id).execution.candidateURL)return '执行会话已经变化';
+              if(!store.get().automation.allowSubmit)return '自动提交已关闭';
               if(fresh.messages.some(m=>m.role==='user'&&normalized(m.text)===normalized(input.prompt)))return '当前会话已有相同通知';
               const execution=store.task(task.id).execution;
-              store.updateTask(task.id,{message:'会话已就绪，正在核对派单草稿',execution:{...execution,
+              store.updateTask(task.id,{message:'会话已就绪，正在核对派单草稿',noticeWait:null,execution:{...execution,stage:'sending',
                 baselineIds:fresh.messages.map(m=>m.id),baselineHadExactNotice:false,candidateURL:fresh.url}});
               broadcast();
+            },
+            beforeEnter:async()=>{
+              const fresh=await wait(bounded(responseSnapshot(contents,platform.adapter,{notice:true}),5000,'回车前未读到会话记录'));
+              live();
+              if(!store.get().automation.allowSubmit)return '自动提交已关闭';
+              if(fresh.blocker||fresh.busy)return fresh.blocker?.message||fresh.busyReason||'会话正在生成回答';
+              if(fresh.messages.some(m=>m.role==='user'&&normalized(m.text)===normalized(input.prompt)))return '会话里已有相同通知';
             },
             onDraftVerified:()=>{
               live();
@@ -1116,12 +1410,19 @@ async function pumpTasks() {
             },
             checkWindow:()=>correctWindow()&&worker.isVisible()&&worker.isFocused()&&contents.isFocused()
           });
+          if(outcome.defer&&!alreadyVisible&&correctWindow()&&worker.isFocused()){
+            worker.museInteractive=false;
+            worker.hide();
+            if(prior&&prior!==worker&&!prior.isDestroyed()&&prior.isVisible()&&!prior.isMinimized())prior.focus();
+          }
+          return outcome;
         } finally {
           if(worker&&!worker.isDestroyed())worker.removeListener('blur',interrupted);
         }
       } : null;
-      const result = await wait(bounded(prepareTask(contents, task, platform.adapter || {}, { signal: run.controller.signal, runId: run.runId, natural: natural || isMediaTask, nativeComposer }), prepTimeoutMs, '网页执行超时；可能已经发送，重试只会检查结果以避免重复'));
+      const result = await wait(bounded(prepareTask(contents, task, platform.adapter || {}, { signal: run.controller.signal, runId: run.runId, natural: natural || isMediaTask, nativeComposer, chatURL: localChat ? store.task(task.id).execution.conversationURL : null }), prepTimeoutMs, '网页执行超时；可能已经发送，重试只会检查结果以避免重复'));
       live();
+      if(noticeJob&&result.defer)return defer(result.defer,result.message);
       if (isNotice(task) && result.status === 'submitted') {
         store.updateTask(task.id,{status:'waiting_response',submittedAt:null,
           execution:{...store.task(task.id).execution,stage:'verifying_notice'},
@@ -1135,7 +1436,7 @@ async function pumpTasks() {
           execution: { ...store.task(task.id).execution, stage: 'awaiting_response', ...(result.sentPrompt ? { sentPrompt: result.sentPrompt } : {}) },
           message: isMediaTask
             ? (task.kind === 'video' ? '已发送视频任务，正在等待 Muse 渲染成品' : '已发送生图任务，正在等待 Muse 生成图片')
-            : '已发送，正在自动等待并收集完整结果'
+            : localChat ? '已尝试提交，正在核对原消息和回复' : '已发送，正在自动等待并收集完整结果'
         });
       } else {
         const { sentPrompt: _sp, ...rest } = result;
@@ -1148,8 +1449,8 @@ async function pumpTasks() {
   } catch (err) {
     if (!run.controller.signal.aborted && taskIsLive(task.id, 'running')) {
       const fresh=store.task(task.id);
-      const unknown=isNotice(fresh)&&fresh.execution?.stage==='sending';
-      store.updateTask(task.id,unknown?{status:'needs_attention',errorCode:'SUBMISSION_UNCONFIRMED',message:'可能已尝试发送；尚未确认通知，不会自动重发'}:{ status: 'failed', message: err.message }); broadcast();
+      const unknown=(isNotice(fresh)||fresh.source==='manager-chat')&&fresh.execution?.stage==='sending';
+      store.updateTask(task.id,unknown?{status:'needs_attention',errorCode:'SUBMISSION_UNCONFIRMED',message:'可能已尝试发送，尚未确认送达，不会自动重发'}:{ status: 'failed', message: err.message }); broadcast();
     }
   } finally {
     taskRuns.delete(task.id); workerBusy = false; workerPromise = null; runningAccountId = null;
@@ -1375,8 +1676,12 @@ async function inspectPersistedNotice(task, platform, candidate) {
   wc.setWindowOpenHandler(()=>({action:'deny'}));
   wc.on('will-navigate',guard);wc.on('will-redirect',guard);
   try {
-    await bounded(wc.loadURL(candidate.url),8000,'原对话暂不可读');
-    const deadline=Date.now()+4500;
+    // Keep one cold verifier alive while Muse restores its chat history.
+    // Reopening it every few seconds can prevent hydration indefinitely.
+    const deadline=Math.min(Date.parse(task.responseDeadline),Date.now()+35000);
+    if(Date.now()>=deadline)return null;
+    await bounded(wc.loadURL(candidate.url),Math.min(20000,deadline-Date.now()),'原对话暂不可读');
+    let restoredAt=0;
     do {
       if (!taskIsLive(task.id,'waiting_response')||quitting) return null;
       const snapshot=await bounded(responseSnapshot(wc,platform.adapter),2500,'原对话暂不可读');
@@ -1384,7 +1689,11 @@ async function inspectPersistedNotice(task, platform, candidate) {
       if(proof)return proof;
       if(explicitFailure(task,snapshot,platform.url))return {blocked:true};
       if(snapshot.blocker||snapshot.url!==candidate.url)return null;
-      await new Promise(r=>setTimeout(r,300));
+      // Once this account's history is restored it can be a snapshot taken
+      // before server persistence. Retry a fresh load within the 75s budget.
+      if(snapshot.messages.some(m=>m.id===candidate.messageId||m.id===candidate.anchorId))restoredAt ||= Date.now();
+      if(restoredAt&&Date.now()-restoredAt>=5000)return null;
+      await new Promise(r=>setTimeout(r,restoredAt?350:700));
     }while(Date.now()<deadline);
   } catch {}
   finally { if(!winCheck.isDestroyed())winCheck.destroy(); }
@@ -1448,6 +1757,28 @@ async function checkReceipts(){
   checkingReceipts=true;
   try{
     const now=Date.now();
+    // A Muse can claim via its own hook while the web reminder is still
+    // waiting. Also reconcile older blocked reminders, read-only, never retry.
+    const unsent=store.tasks().filter(t=>t.claimAssignment&&unattempted(t)&&
+      t.execution?.stage==='not_sent'&&!t.execution.draftVerifiedAt&&
+      (t.status==='needs_attention'||(t.status==='pending'&&t.noticeWait))&&
+      now-Date.parse(t.createdAt)<7*86400000&&(receiptChecks.get(t.id)?.after||0)<=now);
+    for(const t of unsent.slice(-3)){
+      if(quitting)return;
+      const count=(receiptChecks.get(t.id)?.count||0)+1;
+      receiptChecks.set(t.id,{count,after:now+Math.min(1800000,30000*2**(count-1))});
+      try{
+        const outcome=await claims.checkNotice(t);
+        if(!taskIsLive(t.id,t.status))continue;
+        const fresh=store.task(t.id);
+        if(fresh.updatedAt!==t.updatedAt)continue;
+        const patch=skipNotice(fresh,outcome);
+        if(!patch)continue;
+        store.updateTask(t.id,patch);
+        receiptChecks.delete(t.id);
+        broadcast();setImmediate(pumpTasks);
+      }catch{ /* No positive evidence: leave the original reminder untouched. */ }
+    }
     const tasks=store.tasks().filter(t=>isNotice(t)&&!t.claimReceipt?.resultConfirmedAt&&t.execution?.enterAttemptedAt&&
       (t.status==='completed'||(t.status==='needs_attention'&&t.errorCode==='SUBMISSION_UNCONFIRMED')||
        (t.status==='waiting_response'&&!verified(t)))&&
@@ -1463,11 +1794,12 @@ async function checkReceipts(){
   }finally{checkingReceipts=false;}
 }
 async function monitorResponses() {
-  if (!store || quitting || monitoring) return;
-  monitoring = true;
-  try {
-    const accountIds = new Set(store.get().accounts.map(a => a.id));
-    await Promise.allSettled(store.get().tasks.filter(t => t.status === 'waiting_response' && accountIds.has(t.accountId)).map(async task => {
+  if (!store || quitting) return;
+  // A cold verifier for one account must not stall every other response.
+  const snapshotState=store.get();
+  const accountIds = new Set(snapshotState.accounts.map(a => a.id));
+  await Promise.allSettled(snapshotState.tasks.filter(t => t.status === 'waiting_response' && accountIds.has(t.accountId) && !monitoring.has(t.id)).map(async task => {
+      monitoring.add(task.id);
       const expired = Date.now() > new Date(task.responseDeadline || task.createdAt).getTime();
       try {
         if (!taskIsLive(task.id, 'waiting_response')) return;
@@ -1506,12 +1838,15 @@ async function monitorResponses() {
             store.updateTask(task.id,{submittedAt,execution:{...execution,stage:'awaiting_response',conversationURL:proof.url,verifiedNotice:proof},
               responseDeadline:new Date(Date.now()+(task.responseTimeoutSeconds||600)*1000).toISOString(),
               message:'已在独立加载的原对话确认通知，等待回答和 GitHub 领单回执'});
-            if(!snapshot.draftPresent)hideConfirmedNotice(task);
             proofTriedAt.delete(task.id);broadcast();
+            const latest=await bounded(responseSnapshot(contents,platform.adapter),3000,'执行窗口暂不可读');
+            if(!taskIsLive(task.id,'waiting_response'))return;
+            if(!latest.draftPresent&&latest.url===proof.url&&!latest.blocker)hideConfirmedNotice(task);
+            return;
           }
           if(snapshot.url!==proof.url){if(expired)expireResponse(task,task.partialResult||'',true);return;}
         }
-        if (!isNotice(task) && snapshot.url && snapshot.url !== task.execution?.conversationURL) {
+        if (!isNotice(task) && !task.execution?.chatProof && snapshot.url && snapshot.url !== task.execution?.conversationURL) {
           try {
             if (new URL(snapshot.url).origin === new URL(platform.url).origin) {
               store.updateTask(task.id, { execution: { ...store.task(task.id).execution, conversationURL: snapshot.url } });
@@ -1526,6 +1861,17 @@ async function monitorResponses() {
         await maybeAutoApprove(task, contents, platform);
         if (!taskIsLive(task.id, 'waiting_response')) return;
         const result = collectResult(store.task(task.id), snapshot), now = Date.now();
+        if (task.source === 'manager-chat') {
+          if (result.chatIssue || !address(snapshot.url,platform.url)) {
+            store.updateTask(task.id,{ status:'needs_attention',errorCode:'SUBMISSION_UNCONFIRMED',
+              message:(result.chatIssue || '网页地址异常') + '，请核对执行窗口，不会自动重发。' });
+            responseProgress.delete(task.id); broadcast(); return;
+          }
+          if (result.chatProof && !task.execution?.chatProof) {
+            store.updateTask(task.id, {execution:{...store.task(task.id).execution,
+              conversationURL:snapshot.url,chatProof:result.chatProof}});
+          }
+        }
         let progress = responseProgress.get(task.id);
         if (!progress || progress.signature !== result.signature) { progress = { signature: result.signature, changedAt: now, savedAt: progress?.savedAt || 0 }; responseProgress.set(task.id, progress); }
         const stable = now - progress.changedAt >= (result.fallback ? 5000 : 1500);
@@ -1535,6 +1881,7 @@ async function monitorResponses() {
         }
         if (result.complete && (stable || (expired && !result.busy))) {
           clearAccountHealth(task.accountId);
+          if (result.userSeen && isMuse(platform.url)) loginMonitor?.observe(task.accountId, 'verified');
           store.updateTask(task.id, { status: 'completed', result: result.text, resultTruncated: result.truncated, completedAt: new Date().toISOString(), message: '已自动收集本次任务的完整回答', completionEvidence: { kind: result.fallback ? 'website_finished_reply' : 'task_bound_reply', messageIds: result.messageIds }, execution: { ...store.task(task.id).execution, stage: 'completed' } });
           responseProgress.delete(task.id); broadcast(); setImmediate(pumpTasks);
           if (task.claimController) setImmediate(() => continueClaim(task.id));
@@ -1543,15 +1890,18 @@ async function monitorResponses() {
         if (expired || now > new Date(task.responseDeadline || task.createdAt).getTime()) {
           expireResponse(task, result.text, result.userSeen); return;
         }
+        if (task.source === 'manager-chat' && result.userSeen && result.text && !progress.previewed && win && !win.isDestroyed()) {
+          progress.previewed = true;
+          win.webContents.send('muse:chat-preview', { id: task.id, text: result.text.slice(0, 20000) });
+        }
         if (result.text && now - progress.savedAt >= 4000 && result.text.slice(0, 20000) !== store.task(task.id).partialResult) {
           store.updateTask(task.id, { partialResult: result.text.slice(0, 20000), message: result.busy ? 'Muse 正在生成结果' : '正在等待完整交付物' }); progress.savedAt = now; broadcast();
         }
       } catch {
         if (expired) {if(isNotice(task)&&!verified(task))stopUnverifiedNotice(task);else expireResponse(task, task.partialResult || '', true);}
         /* A transient page reload is retried by the next bounded tick. */
-      }
-    }));
-  } finally { monitoring = false; }
+      } finally { monitoring.delete(task.id); }
+  }));
 }
 function register(action, handler, serialized = true) {
   ipcMain.handle('muse:' + action, (event, data) => {
@@ -1582,7 +1932,117 @@ async function continueClaim(id) {
   } catch (err) { notice('无法保存 GitHub 派单状态：'+err.message); }
   finally { claimResuming.delete(id); }
 }
+function registerNetworkIPC(){
+  const book=networkBook(root,store), direct=createDirectBridge();
+  const windows=new Map();
+  register('network-info',()=>book.read());
+  register('network-mark',({a,b,confirmed})=>{
+    if(typeof confirmed!=='boolean')throw Error('请选择确认或清除互联记录');
+    return book.update(a,b,confirmed?'confirmed':'remove');
+  });
+  register('network-open',async({accountId,hostId,url})=>{
+    const account=store.account(accountId);
+    if(account.platformId!=='muse'||!isMuse(store.platform(account.platformId).url))throw Error('仅可使用 Muse 官方账号打开互联');
+    const target=networkURL(url);
+    if(hostId)book.check(hostId,accountId);
+    const old=windows.get(accountId);
+    if(old&&!old.isDestroyed()){
+      if(old.isMinimized())old.restore();
+      old.show();old.focus();
+      if(target!==NETWORK_HOME)throw Error('该账号已有互联窗口，请先完成或关闭原窗口再打开邀请');
+      return book.read();
+    }
+    if(windows.size>=4)throw Error('请先关闭不需要的互联窗口');
+    const rec=recordFor(accountId);
+    await rec.ready;
+    const popup=new BrowserWindow({parent:win,width:1100,height:810,autoHideMenuBar:true,
+      backgroundColor:'#171a1d',title:account.name+' · Muse 互联',webPreferences:remotePreferences(rec.ses)});
+    popup.setMenu(null);
+    popup.on('page-title-updated',e=>e.preventDefault());
+    configureContents(popup.webContents,accountId);
+    if(!popupWindows.has(accountId))popupWindows.set(accountId,new Set());
+    popupWindows.get(accountId).add(popup);
+    windows.set(accountId,popup);
+    popup.on('closed',()=>{
+      windows.delete(accountId);popupWindows.get(accountId)?.delete(popup);
+      if(!quitting&&!deletingAccounts.has(accountId))saveAccount(accountId).catch(()=>notice('请检查账号登录状态'));
+    });
+    // Keep invites out of the embedded chat, API, and persistent contact log.
+    popup.webContents.loadURL(target).catch(()=>{
+      if(!popup.isDestroyed())notice('互联页面未加载成功，请在官方窗口核对网络和登录状态');
+    });
+    return hostId&&target!==NETWORK_HOME ? book.update(hostId,accountId,'opened') : book.read();
+  });
+  register('direct-connect',data=>direct.connect(data),false);
+  register('direct-send',data=>direct.send(data),false);
+  register('direct-check',data=>direct.check(data),false);
+  register('direct-disconnect',id=>direct.disconnect(id),false);
+  register('chat-room-save', data => {
+    const room = store.saveChatRoom(data);
+    broadcast();
+    return room;
+  });
+  register('chat-room-delete', id => {
+    const room = store.deleteChatRoom(id);
+    broadcast();
+    return room;
+  });
+  register('chat-room-send', data => {
+    const room=store.get().chatRooms.find(r=>r.id===data?.roomId);
+    if (!room || !data.roomUpdatedAt || room.updatedAt!==data.roomUpdatedAt) throw Error('群资料已变化，请重新确认收件人');
+    const recipients = data.recipients;
+    if (!Array.isArray(recipients) || !recipients.length || recipients.length > 12) throw Error('请选择群内的接收成员');
+    for (const id of recipients) chatAccount(id);
+    const batch = store.sendChatRound(data);
+    if (!batch.alreadyCreated) { broadcast(); setImmediate(pumpTasks); }
+    return { taskIds:batch.taskIds, alreadyCreated:batch.alreadyCreated };
+  });
+  register('manager-chat',({requestId,accountId,prompt})=>{
+    const account=chatAccount(accountId);
+    if(!store.get().automation.allowSubmit)throw Error('请先在设置中开启网页发送');
+    if(typeof requestId!=='string'||!UUID.test(requestId)||typeof prompt!=='string'||!prompt.trim()||prompt.length>10000)throw Error('请输入有效消息');
+    const job=addTask({requestId:'chat-'+requestId,accountId,prompt:prompt.trim(),mode:'execute',
+      platformId:'muse',title:'快捷对话 · '+account.name.slice(0,75),promptMode:'natural',source:'manager-chat',conversationMode:'continue'});
+    return {taskId:job.id};
+  });
+}
+function registerDeskIPC() {
+  const desk = require('./desk-store').createDesk(root,safeStorage,store);
+  const {verifyChat}=require('./chat-recheck');
+  register('chat-history', options => store.chatHistory(options),false);
+  register('chat-draft-read', data => desk.readDraft(data),false);
+  register('chat-draft-save', data => desk.saveDraft(data),false);
+  register('workbench-list', () => {
+    const local=desk.list();
+    try { local.recentChats=store.chatHistory({limit:30}).tasks; }
+    catch (error) { local.recentChats=[]; notice(error.message); }
+    return local;
+  },false);
+  register('workbench-read', data => desk.read(data),false);
+  register('workbench-decide', data => desk.decide(data),false);
+  register('workbench-accept', data => desk.accept(data,()=>teamBoard),false);
+  register('chat-recheck', async ({id})=>{
+    const task=structuredClone(store.task(id));
+    const platform=store.platform(store.account(task.accountId).platformId);
+    return verifyChat({
+      task,home:platform.url,readTask:taskId=>store.task(taskId),
+      async observe(url) {
+        const page=[executionWindows.get(task.accountId),views.get(task.accountId)]
+          .map(w=>w?.webContents).find(w=>w&&!w.isDestroyed()&&!w.isLoading()&&w.getURL()===url);
+        if (!page) return null;
+        return bounded(responseSnapshot(page,platform.adapter),5000,'原会话暂不可读，没有重发');
+      },
+      pause:ms=>new Promise(resolve=>setTimeout(resolve,ms)),
+      update(taskId,patch) {
+        if(quitting || deletingAccounts.has(task.accountId)) throw Error('已停止核对');
+        store.updateTask(taskId,patch);broadcast();
+      }
+    });
+  },false);
+}
 function registerIPC() {
+  registerNetworkIPC();
+  registerDeskIPC();
   register('state', () => state(), false);
   register('account-display-reorder', order => { store.reorderAccountDisplay(order); broadcast(); return state(); });
   register('add', async data => { const a = store.add(data); updateAccountLink(a.id, data); broadcast(); await select(a.id); return state(); });
@@ -1608,10 +2068,21 @@ function registerIPC() {
   register('select', async id => { await select(id); return state(); });
   register('open-worker', async id => { await openAccountWindow(id); return { opened: true }; });
   register('open-task-chat', async id => {
-    const t = store.task(id), p = store.platform(store.account(t.accountId).platformId);
+    const t = store.tasks().find(row=>row.id===id) || store.archivedTask(id);
+    if (!t) throw Error('找不到这条消息');
+    const p = store.platform(store.account(t.accountId).platformId);
     await select(t.accountId);
     const url = isNotice(t)?verified(t)?.url:t.execution?.conversationURL;
-    if (url && new URL(url).origin === new URL(p.url).origin) await views.get(t.accountId).webContents.loadURL(url).catch(() => {});
+    if (url && address(url,p.url)) {
+      const contents = views.get(t.accountId).webContents;
+      if (contents.getURL() !== url) {
+        if (t.source === 'manager-chat') {
+          const prior = await bounded(responseSnapshot(contents,p.adapter),5000,'请等待账号网页加载完成后再打开');
+          if (prior.draftPresent || prior.busy) throw Error('账号网页有草稿或正在生成，请先处理，已保留当前网页。');
+        }
+        await contents.loadURL(url).catch(() => {});
+      }
+    }
     return state();
   });
   register('save', async () => { if (activeId) await saveAccount(activeId, { force: true }); return state(); });
@@ -1628,7 +2099,24 @@ function registerIPC() {
     const roles=Object.fromEntries(store.get().accounts.filter(a=>a.platformId==='muse'&&aliases[a.id]).map(a=>[aliases[a.id],a.id]));
     return {snapshot,roles};
   },false);
+  register('team-messages', async data => {
+    const session=teamMessages;
+    const result=await session.read({force:data?.force===true,cachedOnly:data?.cachedOnly===true});
+    if(session!==teamMessages)throw Error('GitHub 令牌已更换，请重新读取留言');
+    return result;
+  },false);
+  register('message-open-source', async data => {
+    const {ref,entries}=await teamMessages.read({cachedOnly:true});
+    if(!/^[a-f0-9]{40}$/.test(ref)||data?.ref!==ref)throw Error('留言已更新，请刷新后再打开');
+    const item=entries.find(e=>e.file===data.file && e.line===data.line);
+    if(!item||!Number.isSafeInteger(item.line)||item.line<1)throw Error('找不到对应留言');
+    const parts=item.file.split('/');
+    if(parts.length>2||parts.some(p=>!p||p==='.'||p==='..'||p.includes('\\'))||!item.file.endsWith('.md'))throw Error('留言文件路径无效');
+    const path=parts.map(encodeURIComponent).join('/');
+    if(!testing)await shell.openExternal('https://github.com/yanyilong/zhuge-team-tasks/blob/'+ref+'/messages/'+path+'?plain=1#L'+item.line);
+  },false);
   register('board-open-card', async data => {
+    if(data?.preview===true)return teamBoard.preview(data);
     const {ref,cards}=await teamBoard.read({cachedOnly:true});
     if(!/^[a-f0-9]{40}$/i.test(ref)||data?.ref!==ref)throw Error('任务仓已更新，请刷新看板后再打开');
     const prefix='https://github.com/yanyilong/zhuge-team-tasks/';
@@ -1655,11 +2143,13 @@ function registerIPC() {
   register('claim-token-status', () => githubTokenVault.status(), false);
   register('claim-token-save', data => {
     const status=githubTokenVault.save(data?.token);
+    resetTeamMessages();
     gitWatcher.refresh();issueWatcher.refresh();
     return status;
   });
   register('claim-token-clear', () => {
     const status=githubTokenVault.clear();
+    resetTeamMessages();
     gitWatcher.refresh();issueWatcher.refresh();
     return status;
   });
@@ -1691,11 +2181,11 @@ function registerIPC() {
   register('check-quota', async data => {
     const id = typeof data === 'string' ? data : data?.accountId;
     const force = typeof data === 'object' ? data?.force === true : true;
-    const result = await checkAccountQuota(id || null, { force, background:data?.background===true });
+    const result = await checkAccountQuota(id || null, { force });
     return { quota: result, state: state() };
   }, false);
   register('open-studio', () => openStudio(), false);
-  register('sync-sessions', async () => { const summary = await syncAllAccountSessions(); return { summary, state: state() }; });
+  register('sync-sessions', async () => { const summary = await syncAllAccountSessions(); await loginMonitor?.refresh(); return { summary, state: state() }; });
   register('reset-account-health', id => { resetAccountHealth(id); return state(); });
   register('media-task-add', data => { createMediaTask({ ...data, source: 'local' }); return state(); });
   register('reveal-media', filePath => {
@@ -1803,6 +2293,9 @@ else {
       githubTokenVault=createGithubTokenVault(root,safeStorage);
       const githubEnv=githubTokenVault.env;
       teamBoard=createTeamBoard({root,fetcher:githubFetch,env:githubEnv});
+      // A new token must not inherit private mail or an in-flight sync from the previous session.
+      resetTeamMessages=()=>{ teamMessages=createTeamMessages({fetcher:githubFetch,env:githubEnv}); };
+      resetTeamMessages();
       claims = createClaims({root,accounts:publicAccounts,fetcher:githubFetch,env:githubEnv,manager:(route,body,assignment)=>{
         if(route==='/v1/tasks/batch'&&assignment&&!quitting)return serialize(()=>addTaskBatch(body,assignment));
         const [pathname,query] = route.split('?');
@@ -1824,6 +2317,7 @@ else {
       for (const job of store.tasks()) if (job.claimController && job.status==='completed' && !job.claimDispatch) setImmediate(() => continueClaim(job.id));
       Menu.setApplicationMenu(null); registerIPC(); await createWindow();
       configureAPI().catch(err => notice('本地 AI 接口无法启动：' + err.message));
+      startLoginMonitor();
       if (!testing) serialize(() => syncAllAccountSessions()).catch(() => {});
       taskTimer = setInterval(pumpTasks, 1000); responseTimer = setInterval(monitorResponses, 1000); pumpTasks(); monitorResponses();
     } catch (err) { dialog.showErrorBox('Muse AI Manager 无法启动', err.message); quitting = true; app.quit(); }
@@ -1833,9 +2327,12 @@ else {
     event.preventDefault();
     // Block new mutations, and flush before destroying any Chromium views.
     quitting = true;
+    for (const controller of activeQuotaReads.values()) controller.abort();
     clearInterval(taskTimer);
     clearInterval(responseTimer);
     clearInterval(issueTimer);
+    clearTimeout(statusTimer); statusTimer = null;
+    loginMonitor?.stop();
     flushAll().then(async () => {
       await api.stop();
       for (const id of popupWindows.keys()) closePopups(id);
@@ -1845,7 +2342,7 @@ else {
     }).catch(async err => {
       const { response } = await dialog.showMessageBox(win, { type: 'error', title: '登录态未完全保存', message: err.message,
         detail: '选择返回后重试保存，或退出并保留已写入磁盘的数据。', buttons: ['返回软件', '仍然退出'], defaultId: 0, cancelId: 0 });
-      if (response === 1) app.quit(); else quitting = false;
+      if (response === 1) app.quit(); else { quitting = false; void loginMonitor?.start(); }
     });
   });
   app.on('window-all-closed', () => { if (!quitting) app.quit(); });

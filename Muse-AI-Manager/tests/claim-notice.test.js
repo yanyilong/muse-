@@ -31,6 +31,17 @@ async function env(t,{card=header()}={}) {
   };
   return {ledger,io,state,calls,go:(spec=event)=>run(cfg,spec,io,ledger)};
 }
+test('explicit Muse Network route skips legacy sends even when changed during queueing', async t=>{
+ const network=header().replace('状态：未领','状态：未领\n- 派单渠道：Muse 互联');
+ const e=await env(t,{card:network});
+ assert.equal((await e.go()).state,'network-routed');
+ e.state.pinned=header();
+ assert.equal((await e.go()).state,'network-routed');
+ assert.equal(e.calls.length,0);
+ e.state.live=e.state.pinned=header()+'\n派单渠道：Muse 互联';
+ assert.equal((await e.go()).state,'queued');
+ assert.equal(e.calls.length,1);
+});
 test('bound managed controller routes only to selected member; no body, no fallback', async t=>{
  const e=await env(t), out=await e.go();
  assert.equal(out.state,'queued');

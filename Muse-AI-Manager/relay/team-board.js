@@ -3,13 +3,15 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { atomicWrite } = require('../src/store');
-const { networkFailure, httpFailure } = require('./github-transport');
+const { createTeamGithub } = require('./team-github');
+const { NAME } = require('./claim-notice');
+const { eligible, readDeliveries, validPath } = require('./board-deliveries');
 
-const BASE = 'https://api.github.com/repos/yanyilong/zhuge-team-tasks';
 const SHA = /^[0-9a-f]{40}$/;
 const FILE = /^[^/\\\u0000-\u001f]{1,240}\.md$/i;
 const MAX_BYTES = 512 * 1024;
 const STATUS_VERSION = 3;
+const MEMBER_VERSION = 1;
 const RESTRICTED_FILE = /(?:github_pat_|gh[pousr]_|sk-[a-z0-9_-]{16,}|[a-z0-9]{40,})/i;
 const STATES = new Map(
   Object.entries({
@@ -80,6 +82,23 @@ function statusKey(value) {
   if (/^已?暂停(?:\s*[（(][^()（）]+[）)])?$/.test(key)) return '已暂停';
   return key;
 }
+function cardMember(file, owner) {
+  // Only legacy names have a distinctive pattern. Never infer a custom
+  // role from arbitrary segments of a title, or override an explicit header.
+  if (owner === undefined) {
+    const names = file.slice(0, -3).split('-').filter((s) => /^(?:皮匠\d+|诸葛)$/.test(s));
+    return names.length === 1 ? names[0] : '未分配';
+  }
+  const role = owner
+    .replace(/[\s，,；;](?:派单|截止)\s*[：:].*$/, '')
+    .replace(/。$/, '')
+    .replace(/[（(][^()（）]*[）)]$/, '')
+    .trim();
+  if (!NAME.test(role) || SENSITIVE.test(role) ||
+      /^(?:[-_]+|多处标注|待定|未定|暂无|无|待安排|待分配|待指定|待指派|待认领|未指定|未指派|未安排|未分配|TBD|none|null)$/i.test(role))
+    return '未分配';
+  return role;
+}
 // Read the task header, never synthesized instructions or quoted statuses
 // in the record section. An explicit reassignment wins over the filename.
 function parseCard(file, markdown) {
@@ -109,12 +128,11 @@ function parseCard(file, markdown) {
   let state = STATES.get(key) || '待核对';
   if (/^已完成[（(](?:第一轮|首轮)[）)]$/.test(key)) state = '首轮完成';
   if (pool && ['进行中', '未标注', '常驻'].includes(key)) state = '常驻';
-  const member =
-    (fields.has('负责人')
-      ? fields.get('负责人').match(/^(皮匠[123]|诸葛)(?=$|[\s（(，,；;。])/)
-      : file.match(/(?:^|-)(皮匠[123]|诸葛)(?:-|\.md$)/))?.[1] || '未分配';
+  const member = cardMember(file, fields.get('负责人'));
   const cat = test ? '联调' : category(file, fields.get('业务线'), fields.get('并入任务') || '');
-  const stem = file.slice(0, -3).replace(/^\d{4}-\d{2}-\d{2}-(?:[^-]+-)?(?:皮匠[123]|诸葛)-/, '');
+  // NAME limits the interpolated part to letters, digits, "_" and "-".
+  const prefix = new RegExp('^\\d{4}-\\d{2}-\\d{2}-(?:[^-]+-)?(?:' + member + '|皮匠\\d+|诸葛)-');
+  const stem = file.slice(0, -3).replace(prefix, '');
   const title = test
     ? '派单联调 · ' + stem.replace(/^muse-dispatch-smoke-?/i, '')
     : excerpt(stem === file.slice(0, -3) ? titleLine.replace(/^(?:紧急)?任务令[：:]\s*/, '') || stem : stem, 80) ||
@@ -129,7 +147,7 @@ function parseCard(file, markdown) {
   if (!test && log >= 0) {
     for (const line of lines.slice(log + 1)) {
       if (/^##\s/.test(line)) break;
-      if (/^\s*(?:[-*]\s*)?(?:\d{4}-\d\d-\d\d|\[(?:诸葛|皮匠[123]))/.test(line)) latest = line;
+      if (/^\s*(?:[-*]\s*)?(?:\d{4}-\d\d-\d\d|\[[\p{L}\p{N}_-]{1,48}(?:\]|\s))/u.test(line)) latest = line;
     }
   }
   const stamp = (fields.get('更新时间') || latest).match(/\d{4}-\d\d-\d\d(?:\s+\d\d:\d\d)?/)?.[0] || '';
@@ -152,10 +170,13 @@ function parseCard(file, markdown) {
     } else note = wait || excerpt(fields.get('下一步') || record, 110);
   }
   const id = createHash('sha256').update(file).digest().readUIntBE(0, 6);
-  return { id, file, title, member, state, raw, cat, date, note, stamp, test, wait };
+  const card = { id, file, title, member, state, raw, cat, date, note, stamp, test, wait };
+  if (eligible(card)) card.delivery = readDeliveries(lines, fields, excerpt);
+  return card;
 }
 
 function createTeamBoard({ root, fetcher, env, now = Date.now }) {
+  const { get, tree } = createTeamGithub({fetcher, env, now});
   const file = path.join(root, 'team-board-v1.json');
   let snapshot = { ref: '', checkedAt: '', items: [] },
     inFlight,
@@ -190,53 +211,22 @@ function createTeamBoard({ root, fetcher, env, now = Date.now }) {
     return {
       ref: snapshot.ref,
       checkedAt: snapshot.checkedAt,
-      cards: snapshot.items.map((item) => item.card),
+      cards: snapshot.items.map(({ card, sha }) => ({ ...card, cardSha: sha })),
       stale: !!error || !snapshot.ref || now() - Date.parse(snapshot.checkedAt) > 120000,
       partial: !!snapshot.skipped,
       error: error || (snapshot.skipped ? '部分任务文件过大或格式异常，已跳过 ' + snapshot.skipped + ' 份。' : ''),
     };
   }
-  async function get(route) {
-    let token;
-    try {
-      token = env.MUSE_TASKS_READ_TOKEN;
-    } catch {
-      throw Error('无法读取 GitHub 令牌，请在派单设置里检查。');
-    }
-    if (!token) throw Error('请在 GitHub 派单设置中配置任务仓只读令牌。');
-    const signal = AbortSignal.timeout(12000);
-    let response;
-    try {
-      response = await fetcher(BASE + route, {
-        method: 'GET',
-        signal,
-        redirect: 'error',
-        cache: 'no-store',
-        headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + token },
-      });
-    } catch (err) {
-      throw networkFailure(err, signal);
-    }
-    if (!response.ok) throw httpFailure(response, now());
-    try {
-      return await response.json();
-    } catch {
-      throw Error('GitHub 返回的任务数据无法读取。');
-    }
-  }
-  async function tree(sha) {
-    if (!SHA.test(sha)) throw Error('任务仓目录编号无效。');
-    const doc = await get('/git/trees/' + sha);
-    if (doc?.sha !== sha || doc.truncated !== false || !Array.isArray(doc.tree)) throw Error('任务仓目录不完整。');
-    return doc.tree;
-  }
   async function update() {
     const commits = await get('/commits?per_page=1');
     const ref = commits?.[0]?.sha;
     if (!SHA.test(ref)) throw Error('无法确认任务仓默认分支。');
-    // Old summaries can be truncated or omit the pause reason. Re-read affected cards once.
-    const recheck = (item) => snapshot.statusVersion !== STATUS_VERSION &&
-      ['等待中', '已暂停', '待核对', '已替代'].includes(item.card.state);
+    // Older summaries lost unknown role names and some status details.
+    // Re-read just the affected cards once, even if their SHA hasn't changed.
+    const recheck = ({ card }) =>
+      (eligible(card) && !card.delivery) ||
+      (snapshot.memberVersion !== MEMBER_VERSION && card.member === '未分配') ||
+      (snapshot.statusVersion !== STATUS_VERSION && ['等待中', '已暂停', '待核对', '已替代'].includes(card.state));
     if (snapshot.ref === ref && !snapshot.items.some(recheck)) return snapshot;
     const rootTree = await tree(commits[0].commit?.tree?.sha);
     const folder = rootTree.find((e) => e.type === 'tree' && e.path === 'tasks');
@@ -292,7 +282,34 @@ function createTeamBoard({ root, fetcher, env, now = Date.now }) {
     await Promise.all([worker(), worker(), worker()]);
     if (failed) throw failed;
     const complete = items.filter(Boolean);
-    return { ref, statusVersion: STATUS_VERSION, items: complete, skipped: files.length - complete.length };
+    return { ref, rootSha: commits[0].commit.tree.sha, statusVersion: STATUS_VERSION, memberVersion: MEMBER_VERSION, items: complete, skipped: files.length - complete.length };
+  }
+  // Only resolve a file that was listed by this task in this snapshot. Walk
+  // exact tree entries to reject symlinks, submodules and arbitrary paths.
+  async function preview({ref, file, artifact}) {
+    const target = snapshot.items.find(item => item.card.file === file)?.card;
+    if (!SHA.test(ref) || snapshot.ref !== ref || !SHA.test(snapshot.rootSha) ||
+        !validPath(artifact) || !target?.delivery?.files?.includes(artifact))
+      throw Error('交付文件不存在或快照已变更，请刷新看板。');
+    let hash = snapshot.rootSha, entry;
+    const parts = artifact.split('/');
+    for (const [index, part] of parts.entries()) {
+      entry = (await tree(hash)).find(e => e.path === part);
+      if (!entry || !SHA.test(entry.sha) || (index === parts.length - 1 ?
+          entry.type !== 'blob' || !['100644', '100755'].includes(entry.mode) : entry.type !== 'tree'))
+        throw Error('当前提交中未找到可预览的交付原件。');
+      hash = entry.sha;
+    }
+    if (entry.type !== 'blob' || !Number.isInteger(entry.size) || entry.size < 0 || entry.size > MAX_BYTES)
+      throw Error('仅预览 512 KB 以内的文本文件。');
+    const blob = await get('/git/blobs/' + hash);
+    if (snapshot.ref !== ref || blob?.sha !== hash || blob.encoding !== 'base64' ||
+        typeof blob.content !== 'string' || blob.content.length > MAX_BYTES * 2)
+      throw Error('交付版本已变更，请重新核对。');
+    const bytes = Buffer.from(blob.content, 'base64');
+    if (bytes.length !== entry.size || bytes.includes(0)) throw Error('交付文件不完整或格式异常。');
+    const content = new TextDecoder('utf-8', {fatal:true}).decode(bytes);
+    return {sha:hash, content};
   }
   function read({ force = false, cachedOnly = false } = {}) {
     if (cachedOnly) return Promise.resolve(result());
@@ -326,6 +343,6 @@ function createTeamBoard({ root, fetcher, env, now = Date.now }) {
       });
     return inFlight;
   }
-  return { read };
+  return { read, preview };
 }
 module.exports = { createTeamBoard, parseCard };

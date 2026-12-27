@@ -7,8 +7,9 @@ const ERROR_BODY_RE = /(?:page isn't working|出现错误[^。\n]{0,20}(?:刷新
 
 // Read only message rows in the chat. Navigation, old replies and user text
 // never count as the result of a new execution.
-async function responseSnapshot(contents, adapter = {}) {
+async function responseSnapshot(contents, adapter = {}, { notice = false } = {}) {
   const config = JSON.stringify({
+    notice,
     responseSelector: adapter.responseSelector || '',
     busySelector: adapter.busySelector || '',
     restricted: {
@@ -32,12 +33,27 @@ async function responseSnapshot(contents, adapter = {}) {
           if (/^(?:你|您|You)\\s*[:：]$/i.test(n.textContent.trim())) n.remove();
         });
       }
-      return (clone.innerText || clone.textContent || '').trim();
+      // A detached clone has no layout. Preserve block/BR boundaries so
+      // multiline chat drafts can be compared without guessing by prefix.
+      clone.querySelectorAll('br').forEach(n => n.replaceWith('\\n'));
+      clone.querySelectorAll('p,div,li,pre,blockquote').forEach(n => n.append('\\n'));
+      return (clone.textContent || clone.innerText || '').trim();
     };
     const copyBtnSel = 'button[aria-label="复制回复"],button[aria-label="复制"],button[aria-label="Copy response"],button[aria-label="Copy"],button[aria-label="Copy message"],button[data-testid*="copy"]';
     const stopBtnSel = 'button[aria-label="停止生成"],button[aria-label="停止"],button[aria-label="Stop generating"],button[aria-label="Stop"],button[data-testid="stop-button"]';
-    const stopVisible = [...document.querySelectorAll(stopBtnSel)].some(visible);
-    const rows = log ? [...log.querySelectorAll('[data-message-item="true"],[data-message-role]')] : [];
+    const rendered = e => visible(e) && getComputedStyle(e).visibility === 'visible';
+    const composerRoot = config.notice && document.querySelector('[data-hatch-composer-root]');
+    const stopVisible = config.notice
+      ? [...document.querySelectorAll(stopBtnSel + ',[data-testid="hatch-composer-stop-button"]')].some(e => {
+          if (!rendered(e)) return false;
+          // A generic Stop can belong to a player outside the chat. Only
+          // narrow its scope when the actual Muse composer is identifiable.
+          const generic = ['停止', 'Stop'].includes(e.getAttribute('aria-label')) && !e.getAttribute('data-testid')?.includes('stop-button');
+          return !generic || !composerRoot || !chat || chat.contains(e) || e.closest('[data-hatch-composer-root]');
+        })
+      : [...document.querySelectorAll(stopBtnSel)].some(visible);
+    const rowSelector = '[data-message-item="true"],[data-message-role]';
+    const rows = log ? [...log.querySelectorAll(rowSelector)] : [];
     let messages = rows.map((e, i) => {
       const pos = e.getAttribute('data-message-group-position');
       const role = e.getAttribute('data-message-role') || '';
@@ -78,8 +94,32 @@ async function responseSnapshot(contents, adapter = {}) {
         }));
       } catch { throw new Error('回答区域规则无效'); }
     }
-    let busy = Boolean(log?.querySelector('[aria-busy="true"],[data-streaming="true"],.result-streaming')) || stopVisible;
-    if (config.busySelector) { try { busy ||= [...document.querySelectorAll(config.busySelector)].some(visible); } catch { throw new Error('生成状态规则无效'); } }
+    const busySelector = '[aria-busy="true"],[data-streaming="true"],.result-streaming';
+    let busyReason = '';
+    if (config.notice) {
+      if (stopVisible) busyReason = '会话显示停止生成按钮';
+      else if (log) {
+        // A previous turn may still contain loading previews. A newer user
+        // message separates turns; an explicit stream always takes priority.
+        const lastUser = rows.findLastIndex(row => row.getAttribute('data-message-role') === 'user');
+        for (const marker of log.querySelectorAll(busySelector)) {
+          if (marker.getAttribute('data-streaming') === 'true' || marker.classList?.contains('result-streaming')) {
+            busyReason = '会话仍在输出内容';
+            break;
+          }
+          if (!rendered(marker)) continue;
+          const row = rows.indexOf(marker.closest(rowSelector));
+          if (row >= 0 && row < lastUser) continue;
+          busyReason = '当前会话正在加载';
+        }
+      }
+    }
+    let busy = config.notice ? Boolean(busyReason) : Boolean(log?.querySelector(busySelector)) || stopVisible;
+    if (!busy && config.busySelector) {
+      try { busy = [...document.querySelectorAll(config.busySelector)].some(visible); }
+      catch { throw new Error('生成状态规则无效'); }
+      if (config.notice && busy) busyReason = '命中自定义生成状态规则';
+    }
     const composer = document.querySelector('textarea[data-hatch-composer-prehydration-input="true"],textarea[aria-label="消息"],textarea[aria-label="Message"]');
     const lock = document.querySelector('[data-hatch-composer-lock-status="true"]');
     const error = [...document.querySelectorAll('[role="alert"]')].filter(visible).map(e => e.innerText || '').filter(Boolean).join('\\n').slice(0, 1000);
@@ -113,7 +153,7 @@ async function responseSnapshot(contents, adapter = {}) {
     if (/just a moment|checking your browser/i.test(document.title) || visible(document.querySelector('#challenge-running,iframe[src*="challenges.cloudflare.com"]')) || (challenge && /请稍候|请稍等|稍待片刻/.test(document.title))) {
       blocker = { code: 'VERIFICATION_REQUIRED', message: '网页需要人工安全验证。请点击“打开执行窗口”在真实页面完成验证后再重试。' };
     }
-    return { messages, busy, error, blocker, museChat: Boolean(chat), draftPresent: Boolean(composer?.value?.trim()), locked: Boolean(composer?.disabled || composer?.readOnly), lockMessage: lock?.innerText || '', host, url: location.href };
+    return { messages, busy, ...(busyReason ? { busyReason } : {}), error, blocker, museChat: Boolean(chat), draftPresent: Boolean(composer?.value?.trim()), locked: Boolean(composer?.disabled || composer?.readOnly), lockMessage: lock?.innerText || '', host, url: location.href };
   })()`);
 }
 function detectRestrictedPage({ title = '', bodyText = '', composerVisible = false } = {}) {
@@ -135,7 +175,7 @@ function resultMarkers(id) { return { begin: `[[MUSE_RESULT ${id} BEGIN]]`, end:
 function wirePrompt(task, options = {}) {
   if (task.kind === 'video' || task.kind === 'image') return task.prompt;
   const base = task.instructions ? `${task.instructions}\n\n任务：\n${task.prompt}` : task.prompt;
-  if (task.mode !== 'execute') return base;
+  if (task.mode !== 'execute' || task.source === 'manager-chat') return base;
   if (task.source === 'github-claim-controller') {
     const m = resultMarkers(task.id);
     const receipt = { task: task.claimController?.task || '上文指定的任务路径', ref: '本次提交的完整40位SHA' };
@@ -167,12 +207,24 @@ function collectResult(task, snapshot) {
   const markers = resultMarkers(task.id), baseline = new Set(task.execution?.baselineIds || []);
   const messages = snapshot.messages || [];
   const notice = task.source === 'github-claim-notice';
+  const chat = task.source === 'manager-chat';
   const proof = task.execution?.verifiedNotice;
   let userIndex = notice ? messages.findIndex(m => proof?.messageId && proof.url && task.execution.sentPrompt &&
       m.role === 'user' && m.id === proof.messageId && snapshot.url === proof.url &&
       normalizeForMatch(m.text) === normalizeForMatch(task.execution.sentPrompt))
     : messages.findIndex(m => m.role === 'user' && m.text.includes(markers.receipt));
-  if (userIndex < 0 && task.prompt && !notice) {
+  if (chat) {
+    const expected = normalizeForMatch(task.execution?.sentPrompt || wirePrompt(task));
+    const pin = task.execution?.chatProof;
+    const index = messages.findIndex(m => m.role === 'user' && !baseline.has(m.id) &&
+      (!pin || m.id === pin.id) && normalizeForMatch(m.text) === expected);
+    const moved = pin && snapshot.url !== pin.url;
+    if (moved || messages[index]?.delivery === 'unconfirmed') {
+      return { complete:false, userSeen:false, text:'', chatIssue:moved?'会话已切换':'网页提示消息未送达' };
+    }
+    userIndex = index;
+  }
+  if (userIndex < 0 && task.prompt && !notice && !chat) {
     const sentPromptNorm = normalizeForMatch(task.execution?.sentPrompt || '');
     const corePromptNorm = normalizeForMatch(task.prompt);
     const probe = corePromptNorm.slice(0, 120);
@@ -192,7 +244,7 @@ function collectResult(task, snapshot) {
   // For custom adapters with only an answer selector, changed rows still
   // require the task's unique completion boundary, not an arbitrary new reply.
   const nextUserIndex = userIndex < 0 ? -1 : messages.findIndex((m, i) => i > userIndex && m.role === 'user');
-  const candidates = messages.filter((m, i) => m.role === 'assistant' && (userIndex >= 0 ? i > userIndex && (nextUserIndex < 0 || i < nextUserIndex) : !notice && !baseline.has(m.id)));
+  const candidates = messages.filter((m, i) => m.role === 'assistant' && (userIndex >= 0 ? i > userIndex && (nextUserIndex < 0 || i < nextUserIndex) : !notice && !chat && !baseline.has(m.id)));
   const text = candidates.map(m => m.text).join('\n\n');
   const start = text.indexOf(markers.begin), end = text.lastIndexOf(markers.end);
   let partial = start >= 0 ? text.slice(start + markers.begin.length, end > start ? end : undefined).trim() : text.trim();
@@ -200,14 +252,16 @@ function collectResult(task, snapshot) {
   const last = candidates.at(-1);
   const nativeFinal = userIndex >= 0 && nextUserIndex < 0 && last?.finalState && !snapshot.locked && !snapshot.busy;
   const lastText = last?.text?.trim() || '';
-  const progressOnly = isProgressOnlyText(lastText);
+  // In a chat, “我会下象棋” can be a complete answer. Ignore only UI status labels.
+  const progressOnly = chat ? TRANSIENT_STATUS_RE.test(lastText) : isProgressOnlyText(lastText);
   const fallback = Boolean(start < 0 && partial.length && nativeFinal && !progressOnly);
-  if (fallback && candidates.length > 1) {
+  if (!chat && fallback && candidates.length > 1) {
     const substantial = candidates.map(m => m.text.trim()).filter(t => t && !isProgressOnlyText(t));
     if (substantial.length) partial = substantial.join('\n\n');
   }
   const rejected = Boolean((marked || fallback) && /^(?:这个做不了|我(?:不能|无法|不会)|抱歉[，,：: ]*(?:我)?(?:不能|无法|不会)|无法(?:完成|执行|处理)|I (?:cannot|can't|am unable)|I'm (?:sorry|unable)|Sorry,? I (?:cannot|can't))/i.test((marked ? partial : lastText).trim().replace(/^[#*\s]+/, '')));
   const complete = Boolean((marked || fallback) && !snapshot.busy && !rejected);
-  return { complete, rejected, fallback, userSeen: userIndex >= 0, text: partial.slice(0, 200000), truncated: partial.length > 200000, messageIds: candidates.map(m => m.id), signature: text.length + ':' + text.slice(-4000), busy: snapshot.busy };
+  const binding = chat && userIndex >= 0 ? { chatProof: { id:messages[userIndex].id, url:snapshot.url } } : {};
+  return { ...binding, complete, rejected, fallback, userSeen: userIndex >= 0, text: partial.slice(0, 200000), truncated: partial.length > 200000, messageIds: candidates.map(m => m.id), signature: text.length + ':' + text.slice(-4000), busy: snapshot.busy };
 }
 module.exports = { responseSnapshot, collectResult, wirePrompt, resultMarkers, isProgressOnlyText, detectRestrictedPage };

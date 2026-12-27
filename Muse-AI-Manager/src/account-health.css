@@ -1,0 +1,49 @@
+#dialog:has(#account-health){width:1130px;max-width:calc(100vw - 40px);padding:22px;background:var(--side)}
+#dialog:has(#account-health) .dialog-actions{display:none}
+#dialog:has(#account-health) .dialog-heading{margin-bottom:14px}
+#account-health{font-size:13px;font-variant-numeric:tabular-nums}
+#account-health .ah-tools,#account-health .ah-operations,#account-health .ah-filters{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+#account-health .ah-tools{justify-content:space-between}
+#account-health .ah-filters button{padding:7px 12px;background:none;color:var(--muted);border-radius:6px;border:1px solid transparent}
+#account-health .ah-filters button:hover{background:var(--raised)}
+#account-health .ah-filters [aria-pressed=true]{background:#233d34;color:var(--accent);font-weight:600;border-color:#477366}
+#account-health .ah-operations button{padding:7px 12px;font-size:13px}
+#account-health .ah-summary,#account-health .ah-help{font-size:12px;color:var(--muted);margin:12px 0}
+#account-health .ah-help{margin-bottom:0;line-height:1.7}
+#account-health .ah-list{max-height:max(205px,calc(100vh - 295px));overflow:auto;scrollbar-color:#535d64 transparent;border-radius:9px;border:1px solid var(--line);background:var(--bg)}
+#account-health .ah-grid{display:grid;grid-template-columns:1.15fr 1.3fr 1.18fr 1.05fr 1.1fr 78px;gap:16px;align-items:center;padding:13px 16px}
+#account-health .ah-head{position:sticky;top:0;z-index:1;font-size:12px;font-weight:500;color:var(--muted);background:var(--raised)}
+#account-health .ah-head span:last-child{text-align:center}
+#account-health .ah-row+.ah-row{border-top:1px solid var(--line)}
+#account-health .ah-row:hover,#account-health .ah-row:focus-within{background:#1c2327}
+#account-health .ah-cell{min-width:0;overflow-wrap:anywhere;display:flex;flex-direction:column;align-items:start;gap:5px}
+#account-health .ah-cell strong{font-weight:600}
+#account-health .ah-cell:first-child strong{font-size:14px}
+#account-health .ah-cell small,#account-health .ah-caption{color:var(--muted);font-size:12px}
+#account-health .ah-caption{display:none}
+#account-health .ah-cell .ah-accent{color:var(--accent)}
+#account-health .ah-cell .ah-muted{color:var(--muted)}
+#account-health .ah-cell .ah-blue{color:#a5c9ff}
+#account-health .ah-cell .ah-warn{color:#ffc477}
+#account-health [data-login-state] strong{display:inline-flex;align-items:center;gap:6px}
+#account-health [data-login-state] strong:before{content:"";width:7px;height:7px;flex:none;border-radius:50%;background:currentColor}
+#account-health [data-login-state="expired"] strong{color:var(--error)}
+#account-health [data-login-state="unknown"] strong:before{background:transparent;box-shadow:inset 0 0 0 1.5px currentColor}
+#account-health progress{width:100%;max-width:115px;height:5px;appearance:none;border:none}
+#account-health progress::-webkit-progress-bar{background:var(--line);border-radius:4px}
+#account-health progress::-webkit-progress-value{background:var(--accent);border-radius:4px}
+#account-health progress.ah-low::-webkit-progress-value{background:#ffc477}
+#account-health progress.ah-old::-webkit-progress-value{background:#788487}
+#account-health .ah-actions{display:flex;flex-direction:column;gap:4px;align-items:center}
+#account-health .ah-actions .secondary{padding:4px 9px;font-size:12px}
+#account-health .ah-actions .text-button{padding:3px 9px}
+#account-health .ah-empty{color:var(--muted);text-align:center;padding:26px 10px}
+@media (max-width:890px){
+  #account-health .ah-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;align-items:start}
+  #account-health .ah-head{display:none}
+  #account-health .ah-caption{display:block}
+  #account-health .ah-actions{align-items:start}
+}
+@media (max-width:570px){
+  #account-health .ah-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}

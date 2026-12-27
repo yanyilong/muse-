@@ -53,6 +53,8 @@ function noticeDeliveryState(task){
  if(!task)return 'manager-record-unavailable';
  if(task.source&&task.source!==SOURCE)return 'manager-record-unavailable';
  if(task.claimReceipt?.state==='claimed'&&task.claimReceipt.noticeId===task.title)return 'claimed';
+ if(task.noticeSkipped)return 'not-pending';
+ if(task.status==='pending'&&task.noticeWait)return 'waiting-ready';
  if(verified(task))return task.status==='completed'?'replied-awaiting-claim':'sent-awaiting-claim';
  if(task.execution?.stage==='sending'||task.execution?.stage==='verifying_notice'||task.execution?.stage==='legacy_unverified'||task.submittedAt||task.status==='completed')
    return ['failed','cancelled','needs_attention','completed'].includes(task.status)?'submission-uncertain':'confirming-delivery';

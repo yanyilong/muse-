@@ -1,7 +1,8 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { run, diskLedger, githubReader, UUID, SHA, NAME, TASK } = require('./claim-notice');
+const { run, checkNotice, diskLedger, githubReader, UUID, SHA, NAME, TASK } = require('./claim-notice');
+const { isNotice } = require('../src/claim-proof');
 const SOURCE = 'github-claim-controller';
 const REPOSITORY = 'yanyilong/zhuge-team-tasks';
 function loadConfig(root) {
@@ -45,11 +46,12 @@ function exactRef(result, task) {
 function createClaims({root, accounts, manager, recover, env = process.env, fetcher = fetch}) {
   const github = githubReader(env,fetcher), ledger = diskLedger(path.join(root,'claim-notice-ledger'));
   const config = () => loadConfig(root);
-  const submit = (binding,ref,operation='send') => run(config(),{
-    repo:binding.repository, task:binding.task, ref, operation,
+  const spec = (binding,ref) => ({
+    repo:binding.repository, task:binding.task, ref,
     expectedController:binding.controller, expectedMember:binding.member,
     expectedControllerId:binding.controllerId, expectedMemberId:binding.memberId
-  },{github,manager,recover},ledger);
+  });
+  const submit = (binding,ref,operation='send') => run(config(),{...spec(binding,ref),operation},{github,manager,recover},ledger);
   return {
     aliases: () => Object.fromEntries(Object.entries(config().accounts).map(([role,id])=>[id,role])),
     options: () => {
@@ -57,6 +59,23 @@ function createClaims({root, accounts, manager, recover, env = process.env, fetc
       return { repository:cfg.repository, roles:Object.entries(cfg.accounts).map(([role,id])=>({role, account:active.find(a=>a.id===id)?.name || null})) };
     },
     binding: data => getBinding(config(),accounts(),data),
+    async checkNotice(job) {
+      const a = job?.claimAssignment;
+      if (!isNotice(job) || !a || a.memberId !== job.accountId ||
+          (job.platformId !== undefined && job.platformId !== 'muse') ||
+          (a.repository !== undefined && a.repository !== REPOSITORY))
+        throw Error('无法核对通知的原始派单或接收账号');
+      const verify = cfg => {
+        const binding = getBinding(cfg, accounts(), a);
+        if (binding.controllerId !== a.controllerId || binding.memberId !== a.memberId)
+          throw Error('账号绑定已修改，请重新核对');
+        return binding;
+      };
+      const cfg = config();
+      const result = await checkNotice(cfg, spec(verify(cfg), a.ref), github, job.title);
+      verify(config()); // Account bindings or login may have changed during the two reads.
+      return result;
+    },
     submit,
     fromCompleted: job => {
       const b = job?.claimController;

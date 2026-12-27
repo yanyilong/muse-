@@ -10,6 +10,22 @@ test('a duplicate discovered after the chat loads never inserts a draft or press
  assert.equal(out.status,'needs_attention');
  assert.deepEqual(f.timeline,[]);
 });
+test('a busy session after focus returns to the queue before typing; a late busy signal prevents Enter',async()=>{
+ const cold=sample();
+ const held=await nativeNoticeEnter(cold.contents,input,{...cold.options,beforeDraft:async()=>({defer:'busy',message:'生成中'})});
+ assert.equal(held.defer,'busy');
+ assert.deepEqual(cold.timeline,[]);
+ const late=sample();
+ const out=await nativeNoticeEnter(late.contents,input,{...late.options,beforeEnter:async()=>'生成中'});
+ assert.equal(out.status,'needs_attention');
+ assert.deepEqual(late.timeline,['draft']);
+});
+test('an editor missing briefly during resume can appear before typing',async()=>{
+ const opts={missing:true},f=sample(opts);
+ const out=await nativeNoticeEnter(f.contents,input,{...f.options,sleep:async ms=>{await f.options.sleep(ms);opts.missing=false;}});
+ assert.equal(out.status,'submitted');
+ assert.deepEqual(f.timeline,['draft','keyDown','keyUp']);
+});
 function sample(opts={}){
  const c=new AbortController();
  const events=[], inserts=[], selectors=[], timeline=[];

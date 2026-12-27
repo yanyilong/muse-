@@ -1,5 +1,6 @@
 'use strict';
 const { checkStopped, abortable } = require('./task-control');
+const { observerScript } = require('./quota-structured');
 
 function parseQuotaText(txt) {
   const normalized = String(txt || '').normalize('NFKC');
@@ -58,18 +59,7 @@ function parseQuotaText(txt) {
   return out;
 }
 
-async function dismissQuotaUI(contents) {
-  if (!contents || contents.isDestroyed()) return;
-  for (let i = 0; i < 2; i++) {
-    try {
-      contents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
-      contents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
-      await new Promise(r => setTimeout(r, 120));
-    } catch {}
-  }
-}
-
-async function clickCenter(contents, pt) {
+function clickCenter(contents, pt) {
   if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return false;
   const x = Math.round(pt.x), y = Math.round(pt.y);
   contents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
@@ -77,81 +67,124 @@ async function clickCenter(contents, pt) {
   return true;
 }
 
+const VISIBLE_JS = `
+  const visible = e => e && e.getClientRects().length > 0 &&
+    !e.closest('[aria-hidden=true],[inert]') && getComputedStyle(e).visibility !== 'hidden';
+  const dialogs = [...document.querySelectorAll('[role=dialog],[aria-modal=true],dialog[open]')].filter(visible);
+`;
+
+const CLICK_TARGET_JS = `
+  ${VISIBLE_JS}
+  if (dialogs.length) return null;
+  const target = e => {
+    if (!visible(e) || e.matches(':disabled, [aria-disabled=true]')) return null;
+    const r = e.getBoundingClientRect();
+    const x = Math.round(r.left + r.width / 2), y = Math.round(r.top + r.height / 2);
+    return e.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+  };
+`;
+
 const FIND_SETTINGS_TRIGGER_JS = `(() => {
-  const visible = e => e && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+  ${CLICK_TARGET_JS}
   const labels = ['Settings', '設定', '设置'];
   const b = [...document.querySelectorAll('[data-testid="hatch-dock-more"]')].find(visible)
     || [...document.querySelectorAll('button,[role=button]')].find(e => visible(e) && labels.includes((e.getAttribute('aria-label') || '').trim()));
-  if (!b) return null;
-  const r = b.getBoundingClientRect();
-  return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  return target(b);
 })()`;
 
 const FIND_SETTINGS_MENU_JS = `(() => {
-  const visible = e => e && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+  ${CLICK_TARGET_JS}
   const labels = ['Settings', '設定', '设置'];
   const exact = e => labels.includes((e.textContent || '').trim().split(/\\s*(?:Ctrl|⌘|Command)/i)[0]);
   const b = [...document.querySelectorAll('[role=menuitem]')].find(e => visible(e) && (exact(e) || [...e.querySelectorAll('span,div')].some(exact)))
     || [...document.querySelectorAll('[role=menu] button,[role=menu] span,[role=menu] div')].find(e => visible(e) && exact(e));
-  if (!b) return null;
-  const r = b.getBoundingClientRect();
-  return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  return target(b);
 })()`;
 
+// Filter in the renderer as well. An unrelated modal may contain private
+// text or its own percentage. Never return its contents to the main process.
+const USAGE = /(?:^|\n)\s*(?:(?:usage|用量|使用量)\s*(?:\n|$)|weekly limit|(?:每[週周]|每星期|[週周])(?:上限|限額|限额|額度|额度))/i;
 const READ_DIALOG_TEXT_JS = `(() => {
-  const d = [...document.querySelectorAll('[role=dialog],[aria-modal=true]')]
-    .find(e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden');
-  return d ? (d.innerText || '') : null;
+  ${VISIBLE_JS}
+  if (!dialogs.length) return null;
+  return dialogs.map(d => d.innerText || '').find(text => ${USAGE}.test(text)) || '';
 })()`;
 
-async function readAccountQuota(contents, { timeoutMs = 12000, signal } = {}) {
-  checkStopped(signal);
-  const loadDeadline = Date.now() + 15000;
-  while (!contents.isDestroyed() && contents.isLoading() && Date.now() < loadDeadline) {
-    checkStopped(signal);
-    await abortable(new Promise(r => setTimeout(r, 200)), signal);
+function mergeReading(subscription, dialog) {
+  // Do not combine mismatched snapshots of different weekly usage.
+  if (!subscription || (dialog?.found && Math.abs(subscription.weekly_used_pct - dialog.weekly_used_pct) > 0.5)) {
+    return dialog && { ...dialog, source: 'settings' };
   }
-  if (contents.isDestroyed() || contents.isLoading()) throw new Error('网页尚未加载完成，无法读取额度');
+  const result = { ...subscription, found: true, source: 'subscription', checked_at: new Date().toISOString() };
+  for (const key of ['weekly_reset', 'extra_left', 'extra_used_pct', 'extra_expires']) {
+    if (result[key] == null && dialog?.[key] != null) {
+      result[key] = dialog[key];
+      result.source = 'combined';
+    }
+  }
+  if (result.extra_left || result.extra_expires === 'expired') delete result.extra_pending;
+  else if (dialog?.extra_pending) result.extra_pending = true;
+  return result;
+}
 
-  // A cold page may open the dialog directly or show a menu first. Observe
-  // both on every pass, and never click through an existing dialog.
-  let triggeredAt = 0, retried = false, selected = false, firstWeekly = 0;
+async function readAccountQuota(contents, { timeoutMs = 18000, signal, expectExtra = false } = {}) {
+  checkStopped(signal);
+  // An ancillary iframe may remain loading after the settings UI is usable.
+  const loading = () => contents.isLoadingMainFrame?.() ?? contents.isLoading();
+  const pause = () => abortable(new Promise(r => setTimeout(r, 180)), signal);
+  const loadDeadline = Date.now() + 18000;
+  while (!contents.isDestroyed() && loading() && Date.now() < loadDeadline) await pause();
+  if (contents.isDestroyed() || loading()) throw new Error('网页尚未加载完成，无法读取额度');
+
+  // The caller owns a dedicated hidden window, so no Escape keys are
+  // needed on exit. Never click through a dialog or toggle a visible menu.
+  let triggers = 0, selections = 0, lastClick = -Infinity, weeklySince, blocked = false;
   const deadline = Date.now() + timeoutMs;
   const inspect = expr => abortable(contents.executeJavaScript(expr), signal);
-  try {
-    while (Date.now() < deadline) {
-      checkStopped(signal);
-      if (contents.isDestroyed()) throw new Error('网页窗口已关闭');
-      const txt = await inspect(READ_DIALOG_TEXT_JS);
-      if (txt != null) {
-        const parsed = parseQuotaText(txt);
-        if (parsed.found) {
-          firstWeekly ||= Date.now();
-          if (parsed.extra_left || parsed.extra_expires === 'expired') return parsed;
-          // Some subscriptions only show weekly usage. Give the second
-          // meter a chance to render before accepting a weekly-only result.
-          if (Date.now() - firstWeekly >= 1500 && !parsed.extra_pending) return parsed;
+  let read = READ_DIALOG_TEXT_JS;
+  if (/^https:\/\/(?:www\.)?muse\.ai\//i.test(contents.getURL?.() || '')) {
+    try {
+      await inspect(observerScript(parseQuotaText));
+      read = `({ subscription: window.__museQuotaSnapshot, dialog: ${READ_DIALOG_TEXT_JS} })`;
+    } catch { checkStopped(signal); } // Optional observer, settings still work without it.
+  }
+  while (Date.now() < deadline) {
+    checkStopped(signal);
+    if (contents.isDestroyed()) throw new Error('网页窗口已关闭');
+    const snapshot = await inspect(read);
+    const txt = read === READ_DIALOG_TEXT_JS ? snapshot : snapshot.dialog;
+    blocked = txt != null && !USAGE.test(txt);
+    const parsed = mergeReading(snapshot?.subscription, txt && !blocked ? parseQuotaText(txt) : null);
+    if (parsed?.found) {
+      weeklySince ??= Date.now();
+      if (parsed.extra_left || parsed.extra_expires === 'expired') return parsed;
+      // Missing fixed balances must not overwrite a previously complete
+      // reading. New or weekly-only plans may have no second meter.
+      if (!expectExtra && !parsed.extra_pending && Date.now() - weeklySince >= 3000) return parsed;
+    } else {
+      weeklySince = undefined;
+    }
+    if (txt == null) {
+      const item = await inspect(FIND_SETTINGS_MENU_JS);
+      if (item) {
+        if (selections < 3 && (!selections || Date.now() - lastClick >= 1500) && clickCenter(contents, item)) {
+          selections++;
+          lastClick = Date.now();
         }
-      } else if (!selected && !firstWeekly) {
-        const item = await inspect(FIND_SETTINGS_MENU_JS);
-        if (item) {
-          selected = await clickCenter(contents, item);
-        } else if (!triggeredAt || (!retried && Date.now() - triggeredAt >= 3000)) {
-          const trigger = await inspect(FIND_SETTINGS_TRIGGER_JS);
-          if (trigger && await clickCenter(contents, trigger)) {
-            retried = !!triggeredAt;
-            triggeredAt = Date.now();
-          }
+      } else if (triggers < 3 && Date.now() - lastClick >= 3000) {
+        const trigger = await inspect(FIND_SETTINGS_TRIGGER_JS);
+        if (clickCenter(contents, trigger)) {
+          triggers++;
+          lastClick = Date.now();
         }
       }
-      await abortable(new Promise(r => setTimeout(r, 180)), signal);
     }
-    if (firstWeekly) throw new Error('固定额度尚未加载完成，请稍后刷新');
-    if (!triggeredAt && !selected) throw new Error('找不到设置入口，请确认该账号已登录 Muse');
-    throw new Error('额度面板未读到有效周用量，请检查账号是否已登录');
-  } finally {
-    if (triggeredAt || selected) await dismissQuotaUI(contents);
+    await pause();
   }
+  if (weeklySince != null) throw new Error('固定额度尚未加载完成，请稍后刷新');
+  if (blocked) throw new Error('其他弹窗遮挡了额度面板，请检查该账号的 Muse 页面');
+  if (!triggers && !selections) throw new Error('找不到设置入口，请确认该账号已登录 Muse');
+  throw new Error('额度面板未读到有效周用量，请检查账号是否已登录');
 }
 
 module.exports = { parseQuotaText, readAccountQuota };

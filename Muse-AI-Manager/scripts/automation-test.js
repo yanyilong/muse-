@@ -54,7 +54,7 @@ function mcpClient() {
     const accounts = await client.send('tools/call', { name: 'list_accounts', arguments: {} }); if (accounts.result.isError || accounts.result.structuredContent.data.length !== 2) throw new Error('MCP account tool failed');
     const mcpTask = await client.send('tools/call', { name: 'create_task', arguments: { accountId: first, prompt: 'MCP 安排任务', scheduledAt: new Date(Date.now() + 10800000).toISOString() } }); if (mcpTask.result.isError || mcpTask.result.structuredContent.data.status !== 'pending') throw new Error('MCP task dispatch failed');
     client.process.stdin.end(); client = null;
-    await page.locator('#tasks-button').click(); await expect(page.locator('#task-panel')).toBeVisible(); await expect(page.locator('.task-row')).toHaveCount(7);
+    await page.locator('#tools-button').click(); await page.locator('#tasks-button').click(); await expect(page.locator('#task-panel')).toBeVisible(); await expect(page.locator('.task-row')).toHaveCount(7);
     await page.screenshot({ path: path.resolve(project, '../verification/06-task-queue.png') });
     await app.close(); app = null; await launch(url);
     await expect.poll(async () => { try { return (await api('GET', '/tasks/' + later.id)).status; } catch { return 'starting'; } }, { timeout: 15000 }).toBe('pending');

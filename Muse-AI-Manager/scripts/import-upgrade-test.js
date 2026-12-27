@@ -38,7 +38,7 @@ async function remote(id, code) {
   const fixture = `alias+one@example.com----${url}otp?email=alias%40example.com&token=fixture-one\nother@example.com----${url}otp?email=other%40example.com&token=fixture-two`;
   try {
     stage = 'initial launch'; await launch(url);
-    await page.locator('#import-accounts').click(); await page.locator('#account-import-text').fill(fixture); await page.locator('#confirm').click();
+    await page.locator('#tools-button').click(); await page.locator('#import-accounts').click(); await page.locator('#account-import-text').fill(fixture); await page.locator('#confirm').click();
     await expect(page.locator('#dialog')).not.toBeVisible();
     let s = await ipc('state'); const first = s.accounts[0].id, second = s.accounts[1].id;
     if (s.accounts[0].email !== 'alias+one@example.com' || s.accounts[0].verificationEmail !== 'alias@example.com' || !s.accounts.every(a => a.verificationConfigured)) throw new Error('Alias or link metadata missing');

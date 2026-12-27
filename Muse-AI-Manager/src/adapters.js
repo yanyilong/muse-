@@ -190,7 +190,7 @@ function collectTaskFiles(task) {
 
 // The platform configuration supplies selectors. Keep all website interaction
 // here so a future Muse UI change never changes account/session management.
-async function prepareTask(contents, task, adapter, { signal, runId = randomUUID(), natural = false, nativeComposer = null } = {}) {
+async function prepareTask(contents, task, adapter, { signal, runId = randomUUID(), natural = false, nativeComposer = null, chatURL = null } = {}) {
   checkStopped(signal);
   if (task.source === 'github-claim-notice' && task.mode === 'execute') {
     if (!nativeComposer) return { status: 'needs_attention', message: '派单输入框未就绪，未发送通知。' };
@@ -256,7 +256,7 @@ async function prepareTask(contents, task, adapter, { signal, runId = randomUUID
 
     const payload = JSON.stringify({
       runId,
-      prompt,
+      prompt, chatURL, requireEmpty: Boolean(chatURL && task.chatRoomId),
       preparedDraft: task.preparedDraft || '',
       composerSelector: adapter.composerSelector,
       submitSelector: adapter.submitSelector,
@@ -275,6 +275,16 @@ async function prepareTask(contents, task, adapter, { signal, runId = randomUUID
       if (stopped()) return cancelled;
       if (!input || input.disabled || input.readOnly || !input.getClientRects().length) {
         return { status: 'needs_attention', message: '没有找到可用输入框。请先登录对应账号，或更新网页操作规则。' };
+      }
+      // Repeat the room check after hydration and just before submission.
+      const cleanThread = () => {
+        if (!config.requireEmpty) return true;
+        const log=document.querySelector('[role="log"][data-hatch-chat-column]') || document.querySelector('[role="log"]');
+        return Boolean(log && !log.querySelector('[data-message-item="true"],[data-message-role],[data-message-id]'));
+      };
+      if (!cleanThread()) return {status:'needs_attention',message:'无法确认空白新会话，请检查执行窗口。没有输入群聊消息。'};
+      if (config.chatURL && location.href !== config.chatURL) {
+        return { status: 'needs_attention', message: '会话地址已变化，未输入消息。' };
       }
       const existingDraft = input.value || input.innerText || input.textContent || '';
       if (config.restoreOnly && existingDraft.trim()) return { status: 'ready', message: '网页已有草稿，保留现有内容。' };
@@ -312,6 +322,15 @@ async function prepareTask(contents, task, adapter, { signal, runId = randomUUID
         return { status: 'needs_attention', preparedDraft, message: '发送按钮不可用，提示词已填入但未发送。' };
       }
       if (stopped()) return cancelled;
+      if (config.chatURL) {
+        const normalized = text => String(text).replace(/\\r\\n?/g, '\\n');
+        const draft = input.isContentEditable ? input.innerText : input.value;
+        const stop = '[data-testid="hatch-composer-stop-button"],button[aria-label="停止生成"],button[aria-label="Stop generating"]';
+        if (!cleanThread() || location.href !== config.chatURL || !input.isConnected || input.disabled || input.readOnly ||
+            normalized(draft) !== normalized(config.prompt) || [...document.querySelectorAll(stop)].some(b=>b.getClientRects().length)) {
+          return {status:'needs_attention',message:'草稿或会话已经变化，未点击发送。请核对执行窗口。'};
+        }
+      }
       button.click();
       return { status: 'submitted', sentPrompt: config.prompt, message: '已点击网页发送按钮。此状态不代表 Muse 已完成任务，请在网页确认结果。' };
     })()`), signal);

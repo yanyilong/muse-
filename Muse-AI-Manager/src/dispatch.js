@@ -45,10 +45,26 @@ function normalizedJobs(data) { if (!Array.isArray(data.tasks) || !data.tasks.le
 function requestFingerprint(jobs) { return createHash('sha256').update(JSON.stringify(jobs)).digest('hex'); }
 const norm = s => s.toLocaleLowerCase().trim();
 
-function evaluateAccountQuota(account) {
+// Use the same validity window as the board. A cached value is useful for
+// display after a failed refresh, but cannot prove either capacity or exhaustion.
+const QUOTA_MAX_AGE_MS = 10 * 60_000;
+function datedQuotaPlatforms(accounts) {
+  return new Set(accounts.filter(a => a.quota?.checked_at !== undefined &&
+    Number.isFinite(a.quota.weekly_used_pct)).map(a => a.platformId));
+}
+
+function evaluateAccountQuota(account, nowMs = Date.now(), requireTimestamp = false) {
   const q = account?.quota;
-  if (!q || typeof q !== 'object' || (!q.found && typeof q.weekly_used_pct !== 'number')) {
+  if (!Number.isFinite(q?.weekly_used_pct)) {
     return { tier: 3, depleted: false, low: false, effectiveUsedPct: null, leftPct: null, scoreBonus: 0, label: '' };
+  }
+  // Older versions persisted snapshots without a timestamp. Preserve their
+  // relative order for legacy profiles until the first successful refresh.
+  if (requireTimestamp || q.checked_at !== undefined) {
+    const age = nowMs - Date.parse(q.checked_at);
+    if (!Number.isFinite(age) || age < 0 || age >= QUOTA_MAX_AGE_MS) {
+      return { tier: 3, stale: true, depleted: false, low: false, effectiveUsedPct: null, leftPct: null, scoreBonus: 0, label: '上次额度待刷新' };
+    }
   }
   const raw = String(q.raw || '');
   const planUsed = typeof q.weekly_used_pct === 'number' ? Math.max(0, Math.min(100, q.weekly_used_pct)) : 0;
@@ -90,11 +106,12 @@ function isAccountCoolingDown(account, nowMs = Date.now()) {
 
 function planTasks(state, jobs, { excludeAccountIds = [], nowMs = Date.now() } = {}) {
   const excludedSet = new Set(excludeAccountIds);
+  const datedPlatforms = datedQuotaPlatforms(state.accounts);
   const virtual = [...state.tasks];
   const assignments = jobs.map((job, index) => {
     const candidates = state.accounts.map(a => {
       const profile = normalizeProfile(a.profile), load = workload(virtual, a.id);
-      const quotaEval = evaluateAccountQuota(a);
+      const quotaEval = evaluateAccountQuota(a, nowMs, datedPlatforms.has(a.platformId));
       const cd = isAccountCoolingDown(a, nowMs);
       let excluded = !profile.enabled ? '已暂停接收任务' : !a.confirmed ? '尚未标记登录' : load.open >= profile.maxOpenTasks ? '待办任务已达自动分配上限' : '';
       if (excludedSet.has(a.id)) excluded = '该账号已尝试过';
@@ -134,4 +151,4 @@ function planTasks(state, jobs, { excludeAccountIds = [], nowMs = Date.now() } =
   });
   return { canDispatch: assignments.every(a => a.accountId), assignments, unassignedCount: assignments.filter(a => !a.accountId).length };
 }
-module.exports = { normalizeJob, normalizedJobs, requestFingerprint, planTasks, evaluateAccountQuota, isAccountCoolingDown };
+module.exports = { normalizeJob, normalizedJobs, requestFingerprint, planTasks, datedQuotaPlatforms, evaluateAccountQuota, isAccountCoolingDown };

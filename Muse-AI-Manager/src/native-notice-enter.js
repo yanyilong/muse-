@@ -20,7 +20,8 @@ function inspectComposer({origin,composerSelector,prompt,phase,runId}) {
   const locked=e=>e.disabled||e.readOnly||e.getAttribute('aria-disabled')==='true'||e.getAttribute('aria-readonly')==='true'||!!e.closest('[inert],fieldset[disabled]');
   const editable=e=>e.tagName==='TEXTAREA'||e.tagName==='INPUT'&&['text','search'].includes(e.type)||e.isContentEditable&&!e.parentElement?.isContentEditable;
   const result=(code,extra={})=>({ok:!code,code:code||'READY',...extra});
-  if(location.origin!==origin||document.visibilityState!=='visible'||phase!=='diagnose'&&!document.hasFocus()||window.__museManagerStoppedRuns?.has(runId))return result('FOCUS_OR_ORIGIN');
+  const probe=phase==='probe';
+  if(location.origin!==origin||(!probe&&(document.visibilityState!=='visible'||phase!=='diagnose'&&!document.hasFocus()))||window.__museManagerStoppedRuns?.has(runId))return result('FOCUS_OR_ORIGIN');
   if(/just a moment|checking your browser|人机验证|安全验证/i.test(document.title||'')||
      any('#challenge-running,[data-testid="captcha-challenge"],iframe[src*="challenges.cloudflare.com"],iframe[src*="captcha"]',el=>visible(el,false)))return result('SECURITY_CHECK');
   if(any('dialog[open],[role="dialog"][aria-modal="true"],[role="alertdialog"]',el=>{
@@ -54,7 +55,7 @@ function inspectComposer({origin,composerSelector,prompt,phase,runId}) {
   if(!editor)return result(all.length?'COMPOSER_AMBIGUOUS':'COMPOSER_MISSING',{matches:all.length});
   if(!visible(editor))return result('COMPOSER_LOCKED',{matches:all.length});
   const frozen=window.__museNoticeComposer;
-  if(phase!=='prepare'&&phase!=='diagnose'&&(frozen?.runId!==runId||frozen?.editor!==editor))return result('EDITOR_CHANGED',{matches:all.length});
+  if(!probe&&phase!=='prepare'&&phase!=='diagnose'&&(frozen?.runId!==runId||frozen?.editor!==editor))return result('EDITOR_CHANGED',{matches:all.length});
   const norm=s=>String(s).replace(/\r\n/g,'\n');
   const original=norm(editor.value??editor.innerText??editor.textContent??'');
   const expected=phase==='diagnose'?null:norm(prompt);
@@ -75,6 +76,7 @@ function inspectComposer({origin,composerSelector,prompt,phase,runId}) {
     // has consumed the input. The empty-state overlay goes away when it has.
     if(phase==='send'&&root.querySelector('[data-testid="hatch-composer-placeholder-overlay"]'))return result('DRAFT_SYNC');
   }
+  if(probe)return result(null,{empty,exact,url:location.href});
   const hitTest=()=>{
     const box=editor.getBoundingClientRect(),x=Math.round((Math.max(0,box.left)+Math.min(innerWidth-1,box.right))/2),
       y=Math.round((Math.max(0,box.top)+Math.min(innerHeight-1,box.bottom))/2);
@@ -125,6 +127,10 @@ async function diagnoseComposer(contents,origin,composerSelector){
   const p=await contents.executeJavaScript(script({origin,composerSelector,phase:'diagnose'}));
   return {ok:p?.ok===true,reason:message(p?.code,p),...(Number.isInteger(p?.matches)?{matches:p.matches}:{})};
 }
+async function probeComposer(contents,input){
+  const p=await contents.executeJavaScript(script({...input,phase:'probe'}));
+  return {...p,message:message(p?.code,p)};
+}
 async function nativeNoticeEnter(contents,input,options){
   const {ensureFocus,checkWindow,signal,onWait,sleep=ms=>new Promise(r=>setTimeout(r,ms)),now=Date.now}=options;
   const refused=(code,details)=>({status:'needs_attention',message:message(code,details)+'，未按回车发送'});
@@ -146,16 +152,21 @@ async function nativeNoticeEnter(contents,input,options){
     while(true){
       if(deadline!==null&&now()>=deadline)return lastLock||{ok:false,code:'VISIBLE_COMPOSER_LOCK'};
       const p=await observe(phase);
-      if(p.ok||!['VISIBLE_COMPOSER_LOCK','COMPOSER_LOCKED','CHAT_LOADING','DRAFT_SYNC'].includes(p.code))return p;
+      if(p.ok||!['VISIBLE_COMPOSER_LOCK','COMPOSER_LOCKED','CHAT_LOADING','DRAFT_SYNC','COMPOSER_MISSING'].includes(p.code))return p;
       lastLock=p;
       if(deadline===null){deadline=now()+12000;onWait?.(phase,p.code);}
       await abortable(sleep(Math.min(300,Math.max(0,deadline-now()))),signal);
     }
   };
   const ready=await wait('prepare');
-  if(!ready.ok)return refused(ready.code,ready);
+  if(!ready.ok){
+    if(['CHAT_LOADING','COMPOSER_MISSING'].includes(ready.code))return {...refused(ready.code,ready),defer:'loading'};
+    return refused(ready.code,ready);
+  }
   if(options.beforeDraft){
     const reason=await abortable(options.beforeDraft(),signal);
+    if(reason?.defer&&ready.empty)return reason;
+    if(reason?.defer)return refused('COMPOSER_LOCKED');
     if(reason)return {status:'needs_attention',message:reason+'，未按回车发送'};
   }
   if(ready.empty){
@@ -170,6 +181,10 @@ async function nativeNoticeEnter(contents,input,options){
   if(!first.ok)return refused(first.code,first);
   options.onDraftVerified?.();
   await abortable(sleep(1200),signal);
+  if(options.beforeEnter){
+    const reason=await abortable(options.beforeEnter(),signal);
+    if(reason)return {status:'needs_attention',message:reason+'，已保留草稿，未按回车发送'};
+  }
   const plan=await observe('send');
   checkStopped(signal);
   if(!plan.ok)return refused(plan.code,plan);
@@ -183,4 +198,4 @@ async function nativeNoticeEnter(contents,input,options){
   await abortable(sleep(2000),signal);
   return {status:'submitted',sentPrompt:input.prompt,message:'已尝试在输入框按一次回车；等待网页确认'};
 }
-module.exports={nativeNoticeEnter,diagnoseComposer,inspectComposer};
+module.exports={nativeNoticeEnter,diagnoseComposer,inspectComposer,probeComposer};

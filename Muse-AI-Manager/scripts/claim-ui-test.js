@@ -116,8 +116,16 @@ async function checkClaimProgress(page,state){
     });
     await page.addInitScript(()=>{window.muse={call:(...args)=>window.fixtureMuseCall(...args),onState:fn=>{window.updateTasks=fn},onPage:()=>{},onNotice:()=>{}};});
     await page.goto(require('node:url').pathToFileURL(path.join(__dirname,'../src/index.html')).href);
-    await page.locator('#tasks-button').click();
+    assert.equal(await page.locator('#tasks-button').isVisible(),false);
+    await page.locator('#tools-button').click();
+    await page.locator('#bind-accounts').click();
+    await page.locator('#claim-role-1').waitFor();
+    assert.equal(await page.getByText('返回 GitHub 派单').count(),0);
+    await page.locator('#cancel').click();
+    await page.locator('#tools-button').click(); await page.locator('#tasks-button').click();
+    assert.equal(await page.locator('#github-claim').isVisible(),false);
     await checkClaimProgress(page,state);
+    await page.locator('#legacy-toggle').click();
     await page.locator('#github-claim').click();
     const records=page.locator('#dialog-body > details');
     const summary=records.locator(':scope > summary');
